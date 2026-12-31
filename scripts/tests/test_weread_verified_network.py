@@ -21,6 +21,7 @@ class VerifiedNetworkTest(unittest.TestCase):
         verified = source[start:source.index("\n}\n", start) + 3]
         boundary = r'''
 #include "WeReadHttpClient.h"
+#include <esp_http_client.h>
 #include <cassert>
 #include <cstring>
 using esp_err_t = int;

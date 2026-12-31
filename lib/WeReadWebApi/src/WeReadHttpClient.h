@@ -6,8 +6,6 @@
 
 #include "WeReadNetworkDiagnostic.h"
 
-#include <esp_http_client.h>
-
 namespace WeReadHttpClient {
 
 using DataCallback = std::function<bool(const uint8_t* data, size_t len)>;
@@ -63,7 +61,7 @@ class Session {
  private:
   friend Result request(Session& session, const char* url, const RequestOptions& options, const DataCallback& onData,
                         const HeaderCallback& onHeader, int& status);
-  esp_http_client_handle_t client_ = nullptr;
+  void* client_ = nullptr;
   char host_[128] = {};
   uint32_t newConnections_ = 0;
   uint32_t reusedRequests_ = 0;

@@ -1,3 +1,6 @@
+// clang-format off
+// Arduino/WiFi must be included before esp_http_client.h (which pulls lwip/ip4_addr.h
+// and collides with Arduino IPAddress.h INADDR_NONE macros otherwise).
 #include "WeReadHttpClient.h"
 
 #include <Arduino.h>
@@ -5,6 +8,7 @@
 #include <WiFi.h>
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
+// clang-format on
 
 #include <cctype>
 #include <cstring>
@@ -319,7 +323,9 @@ Session::~Session() { reset(); }
 bool Session::reusable() { return host_[0] && client_ != nullptr; }
 
 void Session::reset() {
-  cleanupClient(client_);
+  auto client = static_cast<esp_http_client_handle_t>(client_);
+  cleanupClient(client);
+  client_ = client;
   host_[0] = '\0';
 }
 
@@ -410,8 +416,10 @@ Result request(Session& session, const char* url, const RequestOptions& options,
     requestOptions.abortContext = &abort;
   }
   const uint32_t started = millis();
-  const Result result = runRequest(url, requestOptions, onData, onHeader, status, session.client_, session.host_,
+  auto client = static_cast<esp_http_client_handle_t>(session.client_);
+  const Result result = runRequest(url, requestOptions, onData, onHeader, status, client, session.host_,
                                    sizeof(session.host_), session.newConnections_, session.reusedRequests_, true);
+  session.client_ = client;
   if (options.diagnostic) options.diagnostic->elapsedMs = uint32_t(millis() - started);
   if (isAborted(requestOptions)) {
     session.reset();
