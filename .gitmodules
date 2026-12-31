@@ -1,4 +1,4 @@
 [submodule "freeink-sdk"]
 	path = freeink-sdk
 	url = https://github.com/ar0c/freeink-sdk.git
-	branch = ar0c/waveshare-local-20261021
+	branch = ar0c/sync-20261231

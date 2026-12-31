@@ -110,8 +110,9 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate(const Channel requestedCh
   otaUrl.clear();
   otaSize = totalSize = releaseNoteCount = 0;
 #if FREEINK_DEVICE_PICCO
+  (void)requestedChannel;
   return UNSUPPORTED_CHANNEL;
-#endif
+#else
   channel = requestedChannel;
   const char* target = targetId();
   if (!target || (requestedChannel == Channel::Stable && std::strcmp(target, "xteink_x4_pro") != 0)) {
@@ -193,6 +194,7 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate(const Channel requestedCh
   updateAvailable = true;
   LOG_INF("OTA", "Fork %s update: %s %zu bytes", channelName, latestVersion.c_str(), otaSize);
   return OK;
+#endif
 }
 
 bool OtaUpdater::isUpdateNewer() const {
@@ -263,8 +265,10 @@ const std::string& OtaUpdater::getLatestVersion() const { return latestVersion; 
 
 OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgress, void* ctx) {
 #if FREEINK_DEVICE_PICCO
+  (void)onProgress;
+  (void)ctx;
   return UNSUPPORTED_CHANNEL;
-#endif
+#else
   if (!isUpdateNewer()) {
     return UPDATE_OLDER_ERROR;
   }
@@ -408,4 +412,5 @@ OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgres
 
   LOG_INF("OTA", "Update completed");
   return OK;
+#endif
 }

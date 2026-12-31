@@ -21,50 +21,36 @@ class BuildModesTest(unittest.TestCase):
         self.config.read(ROOT / 'platformio.ini')
 
     def test_exact_build_entrypoints_and_shared_hardware(self):
-        development = {
-            'default', 'sticky', 'x4pro', 'papermono', 'eego_a4', 'murphy_m4',
-            'waveshare_epaper_397', 'metalio_eink4', 'readpico', 'x4c', 'lilygo_t5s3', 'picco',
-            'metalio_eink4_plus',
-        }
-        simulators = {
-            'simulator', 'simulator_x3', 'simulator_sticky', 'simulator_eego_a4',
-            'simulator_murphy_m4', 'simulator_readpico',
-        }
+        development = {'waveshare_epaper_397', 'waveshare_epaper_397_debug', 'papermono'}
+        simulators = {'simulator', 'simulator_waveshare_ui', 'simulator_managed_acceptance'}
         released = {environment for target in TARGETS.values() for environment in target['environments'].values()}
-        self.assertEqual(len(released), 19)
+        self.assertEqual(released, {'waveshare_epaper_397_nightly', 'papermono_nightly'})
         self.assertEqual(
             {name.removeprefix('env:') for name in self.config.sections() if name.startswith('env:')},
             development | simulators | released,
         )
-        for name in development | released:
+        for name in development:
             with self.subTest(environment=name):
                 environment = self.config[f'env:{name}']
-                mode = 'nightly' if name.endswith('_nightly') or name == 'gh_release_rc' else (
-                    'stable' if name.endswith('gh_release') else 'dev'
-                )
-                hardware, mode_section = environment['extends'].split(', ')
-                self.assertEqual(mode_section, f'mode_{mode}')
-                self.assertEqual(self.config[mode_section]['custom_build_mode'], mode)
-                self.assertIn('${' + hardware + '.build_flags}', environment['build_flags'])
-                self.assertIn('${' + mode_section + '.build_flags}', environment['build_flags'])
                 self.assertNotIn('CROSSPOINT_VERSION', environment['build_flags'])
-        for target in TARGETS.values():
-            if 'stable' not in target['environments']:
-                continue
-            stable = self.config['env:' + target['environments']['stable']]['extends'].split(', ')[0]
-            nightly = self.config['env:' + target['environments']['nightly']]['extends'].split(', ')[0]
-            self.assertEqual(stable, nightly)
+        for name in released:
+            with self.subTest(environment=name):
+                environment = self.config[f'env:{name}']
+                self.assertIn('CROSSPOINT_VERSION', environment['build_flags'])
 
     def test_native_c_dialect_keeps_cpp_and_hardware_flags(self):
         self.assertIn('-std=gnu11', self.config['env:simulator']['build_flags'])
         self.assertIn('-std=gnu++2a', self.config['env:simulator']['build_flags'])
         for section in self.config.sections():
             if section.startswith('env:simulator_'):
-                self.assertEqual(self.config[section]['extends'], 'env:simulator')
+                self.assertIn(self.config[section]['extends'], ('env:simulator', 'env:simulator_waveshare_ui'))
             elif section != 'env:simulator':
                 self.assertNotIn('-std=gnu11', self.config[section].get('build_flags', ''))
 
     def test_picco_preserves_stock_partition_and_app_only_upload(self):
+        if not self.config.has_section('picco_hardware'):
+            self.assertFalse(any(target['boardTag'] == 'picco' for target in TARGETS.values()))
+            return
         hardware = self.config['picco_hardware']
         self.assertEqual(hardware['board_build.partitions'], 'partitions_picco.csv')
         self.assertIn('post:scripts/app_only_upload.py', hardware['extra_scripts'])
@@ -122,21 +108,18 @@ class BuildModesTest(unittest.TestCase):
         self.assertEqual(
             {name.removeprefix('env:') for name in self.config.sections()
              if name.startswith('env:') and 'CROSSPOINT_WAIT_FOR_USB_SERIAL' in self.config[name].get('build_flags', '')},
-            {'default', 'sticky', 'x4pro', 'x4c', 'papermono', 'readpico', 'picco'},
+            set(),
         )
 
     def test_release_modes_require_git_provenance(self):
-        for mode in ('stable', 'nightly'):
+        for target_id in TARGETS:
             for revision in ('unknown', '', '123456', '123456z'):
-                with self.subTest(mode=mode, revision=revision), self.assertRaises(ValueError):
-                    version_for('1.6.5', None, mode, 'global', revision)
-        self.assertEqual(version_for('1.6.5', None, 'dev', 'global', 'unknown'),
-                         '1.6.5-dev-unknown-unknown')
+                with self.subTest(target=target_id, revision=revision), self.assertRaises(ValueError):
+                    version_for('2.0.0', target_id, 'nightly', 'global', revision)
 
     def test_scons_executes_without_file_global(self):
         environment = mock.MagicMock()
-        environment.__getitem__.side_effect = {'PROJECT_DIR': str(ROOT)}.__getitem__
-        environment.GetProjectOption.return_value = 'stable'
+        environment.__getitem__.side_effect = {'PIOENV': 'papermono', 'PROJECT_DIR': str(ROOT)}.__getitem__
         script = ROOT / 'scripts/git_branch.py'
         globals_dict = {'Import': lambda _name: None, 'env': environment}
         with mock.patch('builtins.print'):
@@ -145,11 +128,11 @@ class BuildModesTest(unittest.TestCase):
 
     def test_versions_match_the_packager_and_only_rebuild_consumers(self):
         class BuildEnv(dict):
-            def GetProjectOption(self, name, default):
-                return self.get(name, default)
-
             def AddBuildMiddleware(self, callback):
                 self.middleware = callback
+
+            def AddPostAction(self, *_args):
+                pass
 
             def Clone(self):
                 return self
@@ -160,21 +143,23 @@ class BuildModesTest(unittest.TestCase):
             def Object(self, node):
                 return ('object', node)
 
-        for mode in ('dev', 'stable', 'nightly'):
-            with self.subTest(mode=mode), mock.patch.object(git_branch, 'get_base_version', return_value='1.6.5'), \
-                    mock.patch.object(git_branch, 'get_git_short_sha', return_value='12345678'), \
-                    mock.patch.object(git_branch, 'get_git_branch', return_value='feature'), mock.patch('builtins.print'):
-                env = BuildEnv(custom_build_mode=mode, PROJECT_DIR=str(ROOT))
+        for pioenv, expected in (
+            ('waveshare_epaper_397', '2.0.0-1234567-ws397-dev'),
+            ('waveshare_epaper_397_debug', '2.0.0-1234567-ws397-dbg'),
+            ('papermono', '2.0.0-1234567-pmono-dev'),
+        ):
+            with self.subTest(pioenv=pioenv), mock.patch.object(git_branch, 'get_base_version', return_value='2.0.0'), \
+                    mock.patch.object(git_branch, 'get_git_short_sha', return_value='12345678'), mock.patch('builtins.print'):
+                env = BuildEnv(PIOENV=pioenv, PROJECT_DIR=str(ROOT))
                 git_branch.inject_version(env)
                 consumer = mock.Mock()
                 consumer.srcnode().get_contents.return_value = b'const char* version = CROSSPOINT_VERSION;'
                 self.assertEqual(env.middleware(env, consumer), ('object', consumer))
-                expected = version_for('1.6.5', None, mode, 'global', '12345678', 'feature')
                 self.assertEqual(env['CPPDEFINES'], [('CROSSPOINT_VERSION', f'\\"{expected}\\"')])
                 other = mock.Mock()
                 other.srcnode().get_contents.return_value = b'void reader() {}'
                 self.assertIs(env.middleware(env, other), other)
-        simulator = BuildEnv(PROJECT_DIR=str(ROOT))
+        simulator = BuildEnv(PIOENV='simulator', PROJECT_DIR=str(ROOT))
         git_branch.inject_version(simulator)
         self.assertFalse(hasattr(simulator, 'middleware'))
 

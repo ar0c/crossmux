@@ -86,5 +86,25 @@ class ForkIdentityTest(unittest.TestCase):
                 module['x4pro_identity']('1.5.8', '408dfcd', stamp)
 
 
+    def test_about_and_splash_screens_use_fork_firmware_name(self):
+        root = Path(__file__).resolve().parents[2]
+        about = (root / 'src/activities/settings/AboutActivity.cpp').read_text(encoding='utf-8')
+        self.assertEqual(about.count('add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_FORK_FIRMWARE_NAME));'), 2)
+        self.assertNotIn('add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_CROSSPOINT));', about)
+
+        settings = (root / 'src/activities/settings/SettingsActivity.cpp').read_text(encoding='utf-8')
+        self.assertIn('return tr(STR_FORK_FIRMWARE_NAME);', settings)
+
+        boot = (root / 'src/activities/boot_sleep/BootActivity.cpp').read_text(encoding='utf-8')
+        self.assertIn('GUI.drawSplash(renderer, tr(STR_BOOTING), CROSSPOINT_VERSION);', boot)
+
+        base_theme = (root / 'src/components/themes/BaseTheme.cpp').read_text(encoding='utf-8')
+        splash_start = base_theme.index('void BaseTheme::drawSplash(')
+        splash_end = base_theme.index('\n}', splash_start)
+        splash = base_theme[splash_start:splash_end]
+        self.assertEqual(splash.count('tr(STR_FORK_FIRMWARE_NAME)'), 2)
+        self.assertNotIn('tr(STR_CROSSPOINT)', splash)
+
+
 if __name__ == "__main__":
     unittest.main()

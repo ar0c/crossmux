@@ -20,9 +20,17 @@ SOURCE = 'https://github.com/ar0c/crossmux/releases/download/'
 DESTINATION = 'https://release.ar0c.com/releases/download/'
 LEGACY_DESTINATION = 'https://ooo.ar0c.com/releases/download/'
 TARGETS = {
-    'nightly': {'waveshare_epaper_397': ('waveshare_epaper_397', 'waveshare-epaper-397')},
+    'nightly': {
+        'waveshare_epaper_397': ('waveshare_epaper_397', 'waveshare-epaper-397'),
+        'm5stack_paper_mono': ('papermono', 'papermono'),
+    },
 }
-ALLOWED_TARGET_SETS = {'nightly': ({'waveshare_epaper_397'},)}
+ALLOWED_TARGET_SETS = {
+    'nightly': (
+        {'waveshare_epaper_397'},
+        {'waveshare_epaper_397', 'm5stack_paper_mono'},
+    ),
+}
 BUILD_TAG = re.compile(r'^nightly-build-[0-9a-f]{40}-[0-9]+-[0-9]+$')
 FILENAME = re.compile(r'^[a-z0-9][a-z0-9._-]{0,127}$')
 SHA256 = re.compile(r'^[0-9a-f]{64}$')

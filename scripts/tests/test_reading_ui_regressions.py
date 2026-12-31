@@ -58,7 +58,8 @@ class ReadingUiRegressionTest(unittest.TestCase):
 constexpr int SMALL_FONT_ID=2;
 enum {STR_SLEEP,STR_HOLD_POWER_TO_SLEEP,STR_HW_PWR_HINT,STR_HW_BOOT_HINT};
 const char* tr(int key) {const char* values[]={"休眠","长按休眠","PWR","BOOT"};return values[key];}
-struct CrossPointSettings {enum class UI_THEME {INX,CLASSIC}; enum class SHORT_PWRBTN {SLEEP,HOLD}; SHORT_PWRBTN shortPwrBtn=SHORT_PWRBTN::HOLD;} SETTINGS;
+struct CrossPointSettings {enum UI_THEME {INX,CLASSIC}; enum class SHORT_PWRBTN {SLEEP,HOLD}; SHORT_PWRBTN shortPwrBtn=SHORT_PWRBTN::HOLD;} SETTINGS;
+namespace BoardConfig { struct { int headerOffsetY=0; } ACTIVE; }
 struct HalGPIO {bool wheel=true;} gpio;
 namespace inputCapabilities {bool hasWheelAndBootButtons(const HalGPIO& g){return g.wheel;}}
 struct GfxRenderer {
@@ -93,7 +94,7 @@ struct GfxRenderer {
  void drawLine(int x,int y,int right,int bottom)const{assert(x>=0&&right<480&&y>=760&&bottom<800);++primitives;}
 };
 struct Rect {int x,y,width,height;};
-struct ThemeMetrics {int buttonHintsHeight=40;};
+struct ThemeMetrics {int headerHeight=40; int buttonHintsHeight=40;};
 namespace UiHighDpiProfile {void apply(ThemeMetrics&) {}}
 struct BaseTheme {
  static constexpr int WHEEL_HINTS_HEIGHT=HEIGHT_TOKEN;
@@ -443,8 +444,8 @@ int main() {
 struct Rect { int x,y,width,height; };
 constexpr int UI_12_FONT_ID=1, UI_10_FONT_ID=2, SMALL_FONT_ID=3;
 namespace EpdFontFamily { enum Style { REGULAR, BOLD }; }
-constexpr int STR_CROSSPOINT=0, STR_BOOTING=1;
-const char* tr(int id) {return id==STR_CROSSPOINT ? "CrossMux" : "Booting...";}
+constexpr int STR_CROSSPOINT=0, STR_FORK_FIRMWARE_NAME=1, STR_BOOTING=2;
+const char* tr(int id) {return id==STR_FORK_FIRMWARE_NAME ? "CrossMux ar0c" : id==STR_CROSSPOINT ? "CrossMux" : "Booting...";}
 const char* CROSSPOINT_VERSION;
 const unsigned char Logo120[1]{};
 struct GfxRenderer {

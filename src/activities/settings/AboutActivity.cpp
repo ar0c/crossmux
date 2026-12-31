@@ -173,7 +173,7 @@ void AboutActivity::onEnter() {
   };
   int storageRow;
   if (inx) {
-    add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_CROSSPOINT));
+    add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_FORK_FIRMWARE_NAME));
     add(tr(STR_ABOUT_FIRMWARE_VERSION), CROSSPOINT_VERSION);
     add(tr(STR_ABOUT_DEVICE_MODEL), BoardConfig::ACTIVE.name);
     addChip();
@@ -195,7 +195,7 @@ void AboutActivity::onEnter() {
     add(tr(STR_ABOUT_SD_FREE), tr(STR_LOADING));
     addHardware();
     addMac();
-    add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_CROSSPOINT));
+    add(tr(STR_ABOUT_FIRMWARE_NAME), tr(STR_FORK_FIRMWARE_NAME));
     addTemperature();
     addRuntime();
   }

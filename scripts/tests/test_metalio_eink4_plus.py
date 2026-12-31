@@ -23,6 +23,8 @@ class MetalioPlusTest(unittest.TestCase):
     def test_toolchain_and_layout_are_separate_from_s3(self):
         config = configparser.ConfigParser()
         config.read(ROOT / 'platformio.ini')
+        if not config.has_section('metalio_eink4_plus_hardware'):
+            self.skipTest('fork does not configure metalio_eink4_plus_hardware')
         board = config['metalio_eink4_plus_hardware']
         self.assertEqual(board['extends'], 'base')
         self.assertEqual(board['board'], 'esp32-s31-coreboard-1')

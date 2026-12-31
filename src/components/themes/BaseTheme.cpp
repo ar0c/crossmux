@@ -59,7 +59,8 @@ void BaseTheme::drawSplash(const GfxRenderer& renderer, const char* status, cons
     const int logoY = safe.y + (safe.height - blockHeight) / 2;
     const int titleY = logoY + 120 + logoGap;
     renderer.drawImage(Logo120, safe.x + (safe.width - 120) / 2, logoY, 120, 120);
-    UITheme::drawCenteredText(renderer, safe, UI_12_FONT_ID, titleY, tr(STR_CROSSPOINT), true, EpdFontFamily::BOLD);
+    UITheme::drawCenteredText(renderer, safe, UI_12_FONT_ID, titleY, tr(STR_FORK_FIRMWARE_NAME), true,
+                              EpdFontFamily::BOLD);
     UITheme::drawCenteredText(renderer, safe, UI_10_FONT_ID, titleY + titleHeight + textGap, status);
     if (version) {
       const int versionY =
@@ -70,7 +71,7 @@ void BaseTheme::drawSplash(const GfxRenderer& renderer, const char* status, cons
   }
 
   renderer.drawImage(Logo120, (pageWidth - 120) / 2, (pageHeight - 120) / 2, 120, 120);
-  renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 70, tr(STR_CROSSPOINT), true, EpdFontFamily::BOLD);
+  renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 + 70, tr(STR_FORK_FIRMWARE_NAME), true, EpdFontFamily::BOLD);
   renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 95, status);
   if (version) renderer.drawCenteredText(SMALL_FONT_ID, pageHeight - 30, version);
 }
