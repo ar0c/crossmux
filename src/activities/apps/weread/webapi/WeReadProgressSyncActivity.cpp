@@ -26,6 +26,7 @@
 #include "ProgressMapper.h"
 #include "ReadingStatsStore.h"
 #include "SilentRestart.h"
+#include "WeReadActivity.h"
 #include "WeReadDeviceTimeSource.h"
 #include "WeReadTimeStorage.h"
 #include "WeReadXhtmlCodec.h"
@@ -100,6 +101,23 @@ WeReadProgressContext WeReadProgressSyncActivity::makeContext(const Epub& epub, 
       !WeReadStore::parseGeneratedChapterHref(epub.getSpineItem(localPosition.spineIndex).href,
                                               context.localTocIndex)) {
     return context;
+  }
+
+  if (options.cacheMode != WeReadStore::BookCacheMode::FullBook) {
+    uint64_t wordsBefore = 0;
+    uint32_t chapterWords = 0;
+    uint64_t totalWords = 0;
+    if (WeReadStore::computeBookWordRange(WeReadStore::tocPath(bookId), context.localTocIndex, wordsBefore,
+                                          chapterWords, totalWords) &&
+        totalWords > 0) {
+      const float chapterFrac = localPosition.totalPages > 1
+                                    ? static_cast<float>(localPosition.pageNumber) / (localPosition.totalPages - 1)
+                                    : 0.0f;
+      context.localFraction = std::clamp(
+          static_cast<float>((static_cast<double>(wordsBefore) + static_cast<double>(chapterWords) * chapterFrac) /
+                             static_cast<double>(totalWords)),
+          0.0f, 1.0f);
+    }
   }
 
   context.localOffset = localPosition.visibleTextOffset;
@@ -757,6 +775,20 @@ void WeReadProgressSyncActivity::applyRemoteProgress(const WeReadProtocol::Remot
       break;
     }
     if (exactSpineIndex < 0) {
+      if (options.cacheMode == WeReadStore::BookCacheMode::OnlineWindow) {
+        WeReadStore::ShelfRecord shelfBook;
+        if (WeReadStore::findShelfBookById(bookId_, shelfBook)) {
+          uniqueEpub.reset();
+          auto fetch = makeUniqueNoThrow<WeReadActivity>(renderer, mappedInput, shelfBook, remoteTocIndex,
+                                                         WeReadStore::OnlineWindowAlign::Forward);
+          if (fetch) {
+            // Transfer the active Wi-Fi session to WeReadActivity without restarting on exit.
+            wifiActivated_ = false;
+            activityManager.replaceActivity(std::move(fetch));
+            return;
+          }
+        }
+      }
       LOG_ERR("WRSync", "Remote chapter %u is not present in the downloaded range",
               static_cast<unsigned>(remoteTocIndex));
       error_ = WeReadClient::Error::Unavailable;
@@ -794,6 +826,25 @@ void WeReadProgressSyncActivity::applyRemoteProgress(const WeReadProtocol::Remot
     state_ = State::Failed;
     requestUpdate();
     return;
+  }
+  {
+    WeReadStore::SyncState syncState;
+    WeReadStore::loadSyncState(WeReadStore::bookDirectory(bookId_), syncState);
+    syncState.flags = 0;
+    if (remoteProgress.hasUpdateTime) syncState.baselineUpdateTime = remoteProgress.updateTime;
+    if (remoteProgress.hasChapterOffset) {
+      syncState.baselineChapterOffset = remoteProgress.chapterOffset;
+      if (remoteProgress.chapterUid[0]) {
+        strncpy(syncState.baselineChapterUid, remoteProgress.chapterUid, sizeof(syncState.baselineChapterUid) - 1);
+        syncState.baselineChapterUid[sizeof(syncState.baselineChapterUid) - 1] = '\0';
+      }
+    }
+    const float appliedFraction =
+        preciseRemote ? remoteBookFraction : std::max(0.0f, std::min(100.0f, remoteProgress.percent)) / 100.0f;
+    syncState.baselineMillionths = static_cast<uint32_t>(std::max(0.0f, std::min(1.0f, appliedFraction)) * 1000000.0f + 0.5f);
+    syncState.localTocIndex = preciseRemote ? remoteTocIndex : 0;
+    syncState.localChapterOffset = remoteProgress.hasChapterOffset ? remoteProgress.chapterOffset : 0;
+    WeReadStore::saveSyncState(WeReadStore::bookDirectory(bookId_), syncState);
   }
   uniqueEpub.reset();
   state_ = State::Success;

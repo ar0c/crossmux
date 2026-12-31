@@ -266,7 +266,8 @@ bool batchRequestBody(const Identity& source, ServiceBatch& batch) {
   return true;
 }
 
-bool request(const char* path, const char* token, const char* body, Response& response) {
+bool request(const char* path, const char* token, const char* body, Response& response,
+             WeReadHttpClient::Session* session, const int timeoutMs) {
   char url[256], auth[144];
   const int n = std::snprintf(url, sizeof(url), "https://wesync.ar0c.com%s", path);
   if (n <= 0 || size_t(n) >= sizeof(url)) return false;
@@ -311,7 +312,7 @@ bool request(const char* path, const char* token, const char* body, Response& re
   options.method = body ? "POST" : "GET";
   options.headers = headers;
   options.headerCount = 3;
-  options.timeoutMs = 15000;
+  options.timeoutMs = timeoutMs;
   options.body = reinterpret_cast<const uint8_t*>(body);
   options.bodySize = body ? std::strlen(body) : 0;
   // requestVerified requires caller-owned receive storage. The response is
@@ -323,15 +324,14 @@ bool request(const char* path, const char* token, const char* body, Response& re
   options.diagnostic = &diagnostic;
   size_t received = 0;
   int status = 0;
-  const auto result = WeReadHttpClient::requestVerified(
-      url, options,
-      [&](const uint8_t* data, size_t len) {
-        received += len;
-        if (received > 4096) return false;
-        parser.feed(reinterpret_cast<const char*>(data), len);
-        return !parser.hasError() && !response.bad;
-      },
-      {}, status);
+  const auto onData = [&](const uint8_t* data, size_t len) {
+    received += len;
+    if (received > 4096) return false;
+    parser.feed(reinterpret_cast<const char*>(data), len);
+    return !parser.hasError() && !response.bad;
+  };
+  const auto result = session ? WeReadHttpClient::request(*session, url, options, onData, {}, status)
+                              : WeReadHttpClient::requestVerified(url, options, onData, {}, status);
   parser.feed(" ", 1);
   response.http = status;
   const bool ok = result == WeReadHttpClient::Result::Ok && (status == 200 || status == 202) && !parser.hasError() &&
@@ -388,7 +388,7 @@ bool ServiceClient::connect(const char* account) {
   if (!configure(account)) return false;
   persistServiceDiagnostic("connect_start");
   Response r;
-  if (!request("/api/v1/device", token_, nullptr, r)) return false;
+  if (!request("/api/v1/device", token_, nullptr, r, session_, timeoutMs_)) return false;
   const bool matched = r.fields == 3 && !std::strcmp(r.account, account_) && !std::strcmp(r.device, device_);
   if (!matched) {
     persistServiceDiagnostic("response_identity", -1, r.http, nullptr, 0, 0, r.depth, r.roots, r.fields);
@@ -425,7 +425,8 @@ ServiceClient::Result ServiceClient::exchange(const Identity& id, ServiceJournal
   if (n <= 0 || size_t(n) >= sizeof(body)) return Result::Failed;
   persistServiceDiagnostic(post ? "post_start" : "query_start");
   Response r;
-  if (!request(path, token_, post ? body : nullptr, r)) return post && r.http == 429 ? Result::Full : Result::Failed;
+  if (!request(path, token_, post ? body : nullptr, r, session_, timeoutMs_))
+    return post && r.http == 429 ? Result::Full : Result::Failed;
   if (r.fields != 1023 || std::strcmp(r.account, account_) || std::strcmp(r.device, device_) ||
       std::strcmp(r.id, job) || std::strcmp(r.book, id.book) || std::strcmp(r.source, id.source) ||
       std::strcmp(r.date, date) || r.start != journal.start() || r.end != journal.end() ||
@@ -516,7 +517,7 @@ ServiceClient::Result ServiceClient::exchangeBatch(const Identity& source, Servi
   options.method = "POST";
   options.headers = headers;
   options.headerCount = 3;
-  options.timeoutMs = 15000;
+  options.timeoutMs = timeoutMs_;
   options.body = reinterpret_cast<const uint8_t*>(batch.body);
   options.bodySize = std::strlen(batch.body);
   uint8_t readBuffer[512];
@@ -527,15 +528,17 @@ ServiceClient::Result ServiceClient::exchangeBatch(const Identity& source, Servi
   size_t received = 0;
   int http = 0;
   persistServiceDiagnostic("batch_start");
-  const auto result = WeReadHttpClient::requestVerified(
-      "https://wesync.ar0c.com/api/v1/jobs/batch", options,
-      [&](const uint8_t* data, size_t n) {
-        received += n;
-        if (received > ServiceBatch::kMaxItems * 512 + 256) return false;
-        parser.feed(reinterpret_cast<const char*>(data), n);
-        return !parser.hasError() && !response.bad;
-      },
-      {}, http);
+  const auto onBatchData = [&](const uint8_t* data, size_t n) {
+    received += n;
+    if (received > ServiceBatch::kMaxItems * 512 + 256) return false;
+    parser.feed(reinterpret_cast<const char*>(data), n);
+    return !parser.hasError() && !response.bad;
+  };
+  const auto result =
+      session_ ? WeReadHttpClient::request(*session_, "https://wesync.ar0c.com/api/v1/jobs/batch", options, onBatchData,
+                                           {}, http)
+               : WeReadHttpClient::requestVerified("https://wesync.ar0c.com/api/v1/jobs/batch", options, onBatchData,
+                                                   {}, http);
   parser.feed(" ", 1);
   const bool ok = result == WeReadHttpClient::Result::Ok && (http == 200 || http == 202) && !parser.hasError() &&
                   !response.bad && response.depth == 0 && response.roots == 1 && response.fields == 31 &&

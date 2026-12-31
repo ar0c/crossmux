@@ -22,6 +22,10 @@
 #include "ReaderRotationAnchor.h"
 #include "ReaderToolbarUi.h"
 #include "components/OptionPopup.h"
+#ifdef ENABLE_CHINESE_VERSION
+#include <WeReadClient.h>
+#include <WeReadProtocol.h>
+#endif
 
 class EpubReaderActivity final : public ReaderActivity {
   std::shared_ptr<Epub> epub;
@@ -109,9 +113,37 @@ class EpubReaderActivity final : public ReaderActivity {
 #ifdef ENABLE_CHINESE_VERSION
   std::atomic<uint32_t> pendingMissingChineseCodepoint_{0};
   char wereadBookId_[64] = {};
+  WeReadStore::BookOptions wereadBookOptions_;
+  mutable uint32_t wereadWordCacheToc_ = UINT32_MAX;
+  mutable uint32_t wereadWordCacheChapterWords_ = 0;
+  mutable uint64_t wereadWordCacheBefore_ = 0;
+  mutable uint64_t wereadWordCacheTotal_ = 0;
   bool clearInitialProgressAfterSave_ = false;
+  bool sleepPrepared_ = false;
+  bool wereadSyncDirty_ = false;
+  uint32_t wereadLastTocIndex_ = 0;
+  uint32_t wereadLastVisibleOffset_ = 0;
+  uint32_t wereadLastFractionMillionths_ = 0;
+  enum class AutoPullState : uint8_t { Idle, Eligible, ConnectingWifi, Syncing, Done };
+  AutoPullState autoPullState_ = AutoPullState::Idle;
+  bool autoPullStartedWifi_ = false;
+  unsigned long autoPullStartedAt_ = 0;
+  unsigned long autoPullWifiDeadline_ = 0;
+  std::unique_ptr<WeReadClient::Operation> autoPullOp_;
+  WeReadProtocol::RemoteProgress autoPullConflictRemote_;
   bool maybeOfferCompleteChineseFont();
+  bool isWeReadOnlineWindow() const;
+  bool isWeReadPartialWindow() const;
+  bool canWeReadOnlineSlideForward() const;
+  bool canWeReadOnlineSlideBackward() const;
+  bool promptWeReadOnlineSlide(bool forward);
+  bool launchWeReadOnlineWindow(uint32_t anchorChapter, WeReadStore::OnlineWindowAlign align);
+  void flushWeReadSyncState();
+  void stepWeReadAutoPull();
+  void cancelWeReadAutoPull(bool repaint);
+  bool applyWeReadRemoteInPlace(const WeReadProtocol::RemoteProgress& remote);
 #endif
+  float bookFractionForSpine(int spineIndex, float chapterFraction) const;
 
   // Toolbar reader menu (SETTINGS.readerMenuStyle == READER_MENU_TOOLBAR): drawn
   // over the page instead of pushing the full-screen list menu. Select opens the
@@ -387,6 +419,7 @@ class EpubReaderActivity final : public ReaderActivity {
   ~EpubReaderActivity() override;
 
   void onExit() override;
+  void prepareForSleep() override;
   void loop() override;
   void render(RenderLock&& lock) override;
 

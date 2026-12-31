@@ -34,10 +34,14 @@ struct DownloadOptions {
   enum class ChapterScope : uint8_t {
     WholeBook,
     SelectRange,
+    OnlineWindow,
   };
 
   WeReadStore::ImagePolicy imagePolicy = WeReadStore::ImagePolicy::Embed;
   ChapterScope chapterScope = ChapterScope::WholeBook;
+  WeReadStore::OnlineWindowAlign onlineAlign = WeReadStore::OnlineWindowAlign::Forward;
+  bool hasAnchorChapter = false;
+  uint32_t anchorChapter = 0;
 };
 
 enum class LocalOffsetBasis : uint8_t {
@@ -58,6 +62,8 @@ enum class ProgressSyncMode : uint8_t {
   Compare,
   ApplyRemote,
   UploadLocal,
+  AutoPull,
+  AutoPush,
 };
 
 enum class ProgressSyncOutcome : uint8_t {
@@ -291,8 +297,10 @@ class Operation {
       case ProgressSyncMode::Compare:
         return ProgressAction::SelectDirection;
       case ProgressSyncMode::ApplyRemote:
+      case ProgressSyncMode::AutoPull:
         return ProgressAction::ApplyRemote;
       case ProgressSyncMode::UploadLocal:
+      case ProgressSyncMode::AutoPush:
         return ProgressAction::UploadLocal;
     }
     return ProgressAction::SelectDirection;

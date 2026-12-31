@@ -41,61 +41,6 @@ inline int uxTaskGetStackHighWaterMark(void*) { return 4096; }
 [[maybe_unused]] inline struct { unsigned getFreeHeap() { return 64000; } unsigned getMaxAllocHeap() { return 32000; } } ESP;
 '''
 
-SECURE = r'''
-#pragma once
-#include <algorithm>
-#include <cstring>
-#include <functional>
-#include <string>
-namespace fixture {
-enum class Phase { Idle, Handshake, Write, Read, Body };
-inline Phase phase = Phase::Idle, cancelAt = Phase::Idle;
-inline std::string response;
-inline bool holdHandshake = false, callbackHeld = false, oneShot = false;
-inline size_t position = 0;
-inline int cancellations = 0;
-inline bool cancel(void*) {
-  if (cancelAt == Phase::Idle || phase != cancelAt) return false;
-  ++cancellations;
-  if (oneShot) cancelAt = Phase::Idle;
-  return true;
-}
-}
-namespace freeink {
-class SecureClient {
-  bool connected_ = false;
-  std::function<bool()> abort_;
- public:
-  void stop() { connected_ = false; }
-  bool connected() { return connected_; }
-  void setInsecure() {}
-  void setTimeout(unsigned long) {}
-  void setAbortCallback(std::function<bool()> callback) { abort_ = callback; fixture::callbackHeld = bool(callback); }
-  int connect(const char*, uint16_t) {
-    fixture::phase = fixture::Phase::Handshake;
-    if (fixture::holdHandshake && abort_ && abort_()) return 0;
-    fixture::position = 0;
-    connected_ = true;
-    return 1;
-  }
-  size_t write(const uint8_t*, size_t length) { fixture::phase = fixture::Phase::Write; return length; }
-  int read() {
-    fixture::phase = fixture::Phase::Read;
-    if (fixture::position == fixture::response.size()) return -1;
-    return static_cast<unsigned char>(fixture::response[fixture::position++]);
-  }
-  int read(uint8_t* out, size_t length) {
-    fixture::phase = fixture::Phase::Body;
-    size_t count = std::min(length, fixture::response.size() - fixture::position);
-    memcpy(out, fixture::response.data() + fixture::position, count);
-    fixture::position += count;
-    return static_cast<int>(count);
-  }
-  int available() { return static_cast<int>(fixture::response.size() - fixture::position); }
-};
-}
-'''
-
 
 class WeReadConnectionTest(unittest.TestCase):
     def test_shelf_http_and_json_authentication_failures(self):
@@ -251,50 +196,153 @@ int main() {
         program = r'''
 #include <cassert>
 #include <string>
+#include <esp_crt_bundle.h>
 #include "WeReadHttpClient.h"
 int main() {
   using namespace WeReadHttpClient;
   uint8_t buffer[256];
   RequestOptions options;
-  options.readBuffer = buffer; options.readBufferSize = sizeof(buffer); options.timeoutMs = 50;
+  options.readBuffer = buffer;
+  options.readBufferSize = sizeof(buffer);
+  options.timeoutMs = 15000;
   options.shouldAbort = fixture::cancel;
   options.acceptStatus = [](int status) { return status != 401 && status != 403; };
   int status = -1, dataCalls = 0;
   const auto sink = [&](const uint8_t*, size_t) { ++dataCalls; return true; };
+
+  // 1. Auth rejection aborts before reading body and cleans up user_data.
   for (int code : {401, 403}) {
     for (const char* body : {"", "<html>login required</html>", "{\"errcode\":-2012}"}) {
-      fixture::response = "HTTP/1.1 " + std::to_string(code) + " Forbidden\r\nContent-Length: 99999\r\n\r\n" + body;
+      fixture::resetFixture();
+      fixture::statusCode = code;
+      fixture::body = body;
+      dataCalls = 0;
       assert(request("https://weread.qq.com/web/shelf/sync", options, sink, {}, status) == Result::Aborted);
-      assert(status == code && dataCalls == 0 && !fixture::callbackHeld);
+      assert(status == code && dataCalls == 0 && fixture::lastUserData == nullptr);
+      assert(fixture::lastCrtBundleAttach == esp_crt_bundle_attach);
+      assert(!fixture::lastKeepAlive && fixture::lastDisableAutoRedirect);
     }
   }
-  for (const char* response : {"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
-                              "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"}) {
-    fixture::response = response; dataCalls = 0;
-    assert(request("https://weread.qq.com/web/shelf/sync", options, sink, {}, status) == Result::Ok);
-    assert(dataCalls == 1 && !fixture::callbackHeld);
+
+  // 2. Header validation rejects null and CR/LF before touching transport.
+  {
+    fixture::resetFixture();
+    Header badHeaders[] = {{"Cookie", "wr_vid=1\r\nX-Injected: 1"}};
+    RequestOptions bad = options;
+    bad.headers = badHeaders;
+    bad.headerCount = 1;
+    assert(request("https://weread.qq.com/web/shelf/sync", bad, sink, {}, status) == Result::NetworkError);
+    assert(fixture::initCount == 0 && fixture::openCount == 0);
+
+    Header nullHeader[] = {{"Cookie", nullptr}};
+    bad.headers = nullHeader;
+    assert(request("https://weread.qq.com/web/shelf/sync", bad, sink, {}, status) == Result::NetworkError);
+    assert(fixture::initCount == 0 && fixture::openCount == 0);
   }
+
+  // 3. Session enables keep-alive, scrubs headers across POST -> GET reuse, and resets on host switch.
+  {
+    fixture::resetFixture();
+    fixture::persistent = true;
+    fixture::body = "{}";
+    Session session;
+    const uint8_t payload[] = "{\"bookId\":\"123\"}";
+    Header postHeaders[] = {{"Cookie", "wr_skey=secret"}, {"Content-Type", "application/json"}};
+    RequestOptions postOpt = options;
+    postOpt.method = "POST";
+    postOpt.body = payload;
+    postOpt.bodySize = sizeof(payload) - 1;
+    postOpt.headers = postHeaders;
+    postOpt.headerCount = 2;
+    assert(request(session, "https://weread.qq.com/web/book/chapterInfos", postOpt, sink, {}, status) == Result::Ok);
+    assert(fixture::lastKeepAlive && fixture::lastDisableAutoRedirect);
+    assert(fixture::lastCrtBundleAttach == esp_crt_bundle_attach);
+    assert(session.reusable() && session.newConnections() == 1 && session.reusedRequests() == 0);
+    assert(fixture::lastSentHeaders.count("Content-Type") == 1 && fixture::lastSentHeaders.count("Cookie") == 1);
+
+    // Follow-up GET on same host with no Cookie/Content-Type must scrub previous headers.
+    assert(request(session, "https://weread.qq.com/web/book/getProgress", options, sink, {}, status) == Result::Ok);
+    assert(fixture::deleteAllHeadersCount == 1);
+    assert(session.newConnections() == 1 && session.reusedRequests() == 1);
+    assert(fixture::lastSentHeaders.count("Content-Type") == 0 && fixture::lastSentHeaders.count("Cookie") == 0);
+    assert(fixture::lastSentHeaders["Host"] == "weread.qq.com");
+
+    // Switching host tears down the old connection and opens a new one.
+    assert(request(session, "https://res.weread.qq.com/img.jpg", options, sink, {}, status) == Result::Ok);
+    assert(fixture::cleanupCount == 1 && session.newConnections() == 2 && session.reusedRequests() == 1);
+    assert(fixture::lastSentHeaders.count("Cookie") == 0);
+  }
+
+  // 4. Stale keep-alive GET transparently reconnects once; POST never retries; cert verify error never retries.
+  {
+    fixture::resetFixture();
+    fixture::persistent = true;
+    fixture::body = "{}";
+    Session session;
+    assert(request(session, "https://weread.qq.com/web/book/info", options, sink, {}, status) == Result::Ok);
+    assert(session.reusable());
+
+    fixture::failOpenCount = 1;
+    assert(request(session, "https://weread.qq.com/web/book/getProgress", options, sink, {}, status) == Result::Ok);
+    assert(session.newConnections() == 2 && session.reusedRequests() == 1);
+
+    fixture::failHeadersCount = 1;
+    assert(request(session, "https://weread.qq.com/web/book/getProgress", options, sink, {}, status) == Result::Ok);
+    assert(session.newConnections() == 3 && session.reusedRequests() == 2);
+
+    // Reused POST must NOT retry on open failure.
+    const uint8_t payload[] = "{}";
+    RequestOptions postOpt = options;
+    postOpt.method = "POST";
+    postOpt.body = payload;
+    postOpt.bodySize = 2;
+    fixture::failOpenCount = 1;
+    const int opensBefore = fixture::openCount;
+    assert(request(session, "https://weread.qq.com/web/book/read", postOpt, sink, {}, status) == Result::NetworkError);
+    assert(fixture::openCount == opensBefore + 1 && !session.reusable());
+
+    // Reused GET with TLS verify failure must NOT retry or downgrade.
+    assert(request(session, "https://weread.qq.com/web/book/info", options, sink, {}, status) == Result::Ok);
+    fixture::failOpenCount = 1;
+    fixture::tlsVerify = 8;
+    NetworkDiagnostic diag;
+    RequestOptions diagOpt = options;
+    diagOpt.diagnostic = &diag;
+    const int opensBeforeCert = fixture::openCount;
+    assert(request(session, "https://weread.qq.com/web/book/info", diagOpt, sink, {}, status) == Result::NetworkError);
+    assert(fixture::openCount == opensBeforeCert + 1 && diag.verify == 8 && !diag.transientReadFailure());
+  }
+
+  // 5. Cancellation across BeforeOpen, Write, Body (persistent and one-shot) plus sink abort.
   for (bool oneShot : {false, true}) {
-    fixture::oneShot = oneShot;
-    for (auto phase : {fixture::Phase::Handshake, fixture::Phase::Write, fixture::Phase::Read, fixture::Phase::Body}) {
-      fixture::phase = fixture::Phase::Idle; fixture::cancelAt = phase;
-      fixture::holdHandshake = true; fixture::cancellations = 0;
-      fixture::response = phase == fixture::Phase::Read ? "" : "HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n{}";
-      assert(request("https://weread.qq.com/web/shelf/sync", options, sink, {}, status) == Result::Cancelled);
-      assert(fixture::cancellations > 0 && !fixture::callbackHeld);
+    for (auto phase : {fixture::Phase::BeforeOpen, fixture::Phase::Write, fixture::Phase::Body}) {
+      fixture::resetFixture();
+      fixture::oneShot = oneShot;
+      fixture::cancelAt = phase;
+      fixture::body = "0123456789abcdef";
+      fixture::maxReadChunk = 4;
+      if (phase == fixture::Phase::BeforeOpen) fixture::phase = fixture::Phase::BeforeOpen;
+      const uint8_t payload[] = "01234567";
+      RequestOptions cancelOpt = options;
+      if (phase == fixture::Phase::Write) {
+        cancelOpt.method = "POST";
+        cancelOpt.body = payload;
+        cancelOpt.bodySize = sizeof(payload) - 1;
+      }
+      assert(request("https://weread.qq.com/web/shelf/sync", cancelOpt, sink, {}, status) == Result::Cancelled);
+      assert(fixture::cancellations > 0 && fixture::lastUserData == nullptr);
       if (oneShot) assert(fixture::cancellations == 1);
     }
   }
-  fixture::phase = fixture::Phase::Idle; fixture::cancelAt = fixture::Phase::Idle;
-  fixture::holdHandshake = false; fixture::response.clear();
-  assert(request("https://weread.qq.com/web/shelf/sync", options, sink, {}, status) == Result::NetworkError);
-  fixture::response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+  fixture::resetFixture();
+  fixture::body = "{}";
   assert(request("https://weread.qq.com/web/shelf/sync", options,
                  [](const uint8_t*, size_t) { return false; }, {}, status) == Result::Aborted);
+  assert(fixture::lastUserData == nullptr);
 }
 '''
         run(program, headers={
-            "Arduino.h": ARDUINO, "SecureClient.h": SECURE,
+            "Arduino.h": ARDUINO,
             "Logging.h": "#pragma once\n#define LOG_DBG(...) ((void)0)\n#define LOG_INF(...) ((void)0)\n#define LOG_ERR(...) ((void)0)\n",
             "WiFi.h": "#pragma once\nusing wifi_mode_t=int; constexpr int WIFI_MODE_STA=1, WL_CONNECTED=3;\ninline struct { int getMode() { return 1; } int status() { return 3; } } WiFi;\n",
         }, sources=[API / "WeReadHttpClient.cpp"], defines=["FREEINK_NET_WOLFSSL=1", "CROSSPOINT_VERSION=\"test\""])

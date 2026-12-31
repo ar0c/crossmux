@@ -70,11 +70,17 @@
 #include "util/ReadingBackground.h"
 #include "util/ReadingGuideLine.h"
 #ifdef ENABLE_CHINESE_VERSION
+#include <HalPowerManager.h>
 #include <ManagedWeReadClient.h>
 #include <WeReadDeviceTimeSource.h>
 #include <WeReadStore.h>
+#include <WeReadXhtmlCodec.h>
 
+#include "WifiCredentialStore.h"
+#include "activities/apps/weread/WeReadActivity.h"
 #include "activities/apps/weread/WeReadProgressSyncActivity.h"
+#include "activities/apps/weread/webapi/WeReadAutoSync.h"
+#include "activities/apps/weread/webapi/WeReadTimeSync.h"
 #include "activities/settings/FontDownloadActivity.h"
 #endif
 #include "clippings/ClippingText.h"
@@ -347,17 +353,58 @@ EpubReaderActivity::~EpubReaderActivity() {
   }
 }
 
-void EpubReaderActivity::onExit() {
-  if (isViewingNonlinearSpine()) {
-    const auto position = chapterPosition();
-    saveProgress(currentSpineIndex, position.pageIndex, position.totalPages);
-  } else if (footnoteDepth > 0 && epub) {
-    const SavedPosition& origin = savedPositions[0];
-    saveProgress(origin.spineIndex, origin.pageNumber, origin.pageCount);
+void EpubReaderActivity::prepareForSleep() {
+#ifdef ENABLE_CHINESE_VERSION
+  if (sleepPrepared_) return;
+  sleepPrepared_ = true;
+  cancelWeReadAutoPull(false);
+  if (epub) {
+    if (isViewingNonlinearSpine()) {
+      const auto position = chapterPosition();
+      saveProgress(currentSpineIndex, position.pageIndex, position.totalPages);
+    } else if (footnoteDepth > 0) {
+      const SavedPosition& origin = savedPositions[0];
+      saveProgress(origin.spineIndex, origin.pageNumber, origin.pageCount);
+    } else if (section) {
+      saveProgress(currentSpineIndex, section->currentPage, section->estimatedTotalPages());
+    }
+    flushWeReadSyncState();
   }
-
   READING_STATS.endSession();
   ACHIEVEMENTS.recordSessionEnded(READING_STATS.getLastSessionSnapshot());
+  READING_STATS.saveToFile();
+  {
+    RenderLock lock;
+    if (section) {
+      nextPageNumber = section->currentPage;
+      cachedChapterTotalPageCount = section->estimatedTotalPages();
+    }
+    section.reset();
+  }
+#endif
+  ReaderActivity::prepareForSleep();
+}
+
+void EpubReaderActivity::onExit() {
+#ifdef ENABLE_CHINESE_VERSION
+  cancelWeReadAutoPull(false);
+  if (!sleepPrepared_) {
+#endif
+    if (isViewingNonlinearSpine()) {
+      const auto position = chapterPosition();
+      saveProgress(currentSpineIndex, position.pageIndex, position.totalPages);
+    } else if (footnoteDepth > 0 && epub) {
+      const SavedPosition& origin = savedPositions[0];
+      saveProgress(origin.spineIndex, origin.pageNumber, origin.pageCount);
+    }
+#ifdef ENABLE_CHINESE_VERSION
+    flushWeReadSyncState();
+#endif
+    READING_STATS.endSession();
+    ACHIEVEMENTS.recordSessionEnded(READING_STATS.getLastSessionSnapshot());
+#ifdef ENABLE_CHINESE_VERSION
+  }
+#endif
 #if FREEINK_DEVICE_READPICO
   // Four frames of PSRAM; the reader is the only owner and gives them back here.
   freePageCache();
@@ -489,22 +536,65 @@ bool EpubReaderActivity::loadBook() {
   }
 
 #ifdef ENABLE_CHINESE_VERSION
+  wereadBookOptions_ = {};
+  wereadWordCacheToc_ = UINT32_MAX;
+  wereadWordCacheChapterWords_ = 0;
+  wereadWordCacheBefore_ = 0;
+  wereadWordCacheTotal_ = 0;
   if (wereadBookId_[0]) {
-    float initialProgress = 0.0f;
-    const bool loaded = WeReadStore::loadInitialProgress(wereadBookId_, initialProgress);
-    if (hasSavedProgress || !loaded || initialProgress <= 0.0f) {
+    const std::string bookDir = WeReadStore::bookDirectory(wereadBookId_);
+    WeReadStore::loadBookOptions(bookDir, wereadBookOptions_);
+    if (isWeReadOnlineWindow()) {
       WeReadStore::clearInitialProgress(wereadBookId_);
-    } else if (jumpToFraction(initialProgress)) {
-      clearInitialProgressAfterSave_ = true;
+      if (!hasSavedProgress) {
+        WeReadStore::SyncState syncState;
+        if (WeReadStore::loadSyncState(bookDir, syncState)) {
+          for (int spine = 0; spine < epub->getSpineItemsCount(); ++spine) {
+            uint32_t tocIdx = 0;
+            if (!WeReadStore::parseGeneratedChapterHref(epub->getSpineItem(spine).href, tocIdx) ||
+                tocIdx != syncState.localTocIndex) {
+              continue;
+            }
+            currentSpineIndex = cachedSpineIndex = spine;
+            nextPageNumber = 0;
+            cachedChapterTotalPageCount = 0;
+            cachedVisibleTextOffset.reset();
+            if (syncState.pendingWindowEnd()) {
+              pendingPageJump = std::numeric_limits<uint16_t>::max();
+              syncState.flags = static_cast<uint8_t>(syncState.flags & ~WeReadStore::kSyncFlagPendingWindowEnd);
+              WeReadStore::saveSyncState(bookDir, syncState);
+            } else if (syncState.localChapterOffset > 0) {
+              const std::string tmpPath = epub->getCachePath() + "/weread-open-map.part";
+              if (Storage.exists(tmpPath.c_str())) Storage.remove(tmpPath.c_str());
+              if (epub->extractItemToFile(epub->getSpineItem(spine).href, tmpPath)) {
+                uint32_t vis = 0;
+                if (WeReadXhtmlCodec::nativeToVisibleOffset(tmpPath, syncState.localChapterOffset, vis)) {
+                  cachedVisibleTextOffset = vis;
+                }
+                Storage.remove(tmpPath.c_str());
+              }
+            }
+            break;
+          }
+        }
+      }
     } else {
-      WeReadStore::clearInitialProgress(wereadBookId_);
+      float initialProgress = 0.0f;
+      const bool loaded = WeReadStore::loadInitialProgress(wereadBookId_, initialProgress);
+      if (hasSavedProgress || !loaded || initialProgress <= 0.0f) {
+        WeReadStore::clearInitialProgress(wereadBookId_);
+      } else if (jumpToFraction(initialProgress)) {
+        clearInitialProgressAfterSave_ = true;
+      } else {
+        WeReadStore::clearInitialProgress(wereadBookId_);
+      }
     }
   }
 #endif
 
   READING_STATS.beginSession(
       epub->getPath(), epub->getTitle(), epub->getAuthor(), epub->getCoverBmpPath(),
-      clampPercent(static_cast<int>(epub->calculateProgress(currentSpineIndex, 0.0f) * 100.0f + 0.5f)),
+      clampPercent(static_cast<int>(bookFractionForSpine(currentSpineIndex, 0.0f) * 100.0f + 0.5f)),
       getStatsChapterTitle(*epub, currentSpineIndex, cachedVisibleTextOffset), 0);
 
 #ifdef ENABLE_CHINESE_VERSION
@@ -533,12 +623,58 @@ bool EpubReaderActivity::loadBook() {
   if (!CLIPPINGS.loadForBook(epub->getPath(), epub->getTitle(), epub->getAuthor(), "epub")) {
     LOG_ERR("CLIP", "Failed to load clippings for %s", epub->getPath().c_str());
   }
+#ifdef ENABLE_CHINESE_VERSION
+  sleepPrepared_ = false;
+  wereadSyncDirty_ = false;
+  autoPullState_ = AutoPullState::Idle;
+  const bool freshOnlineWindowOpen = isWeReadOnlineWindow() && !hasSavedProgress;
+  if (wereadBookId_[0] && !clearInitialProgressAfterSave_ && !freshOnlineWindowOpen && !WeReadTimeSync::active() &&
+      powerManager.getBatteryPercentage() >= 20 && WeReadAutoSync::canAttemptAutoWifi() &&
+      WeReadAutoSync::hasSavedWifiCredential()) {
+    autoPullState_ = AutoPullState::Eligible;
+  }
+#endif
   return true;
 }
 
 ChapterPosition EpubReaderActivity::chapterPosition() const {
   if (section) return {section->currentPage, section->estimatedTotalPages()};
   return {nextPageNumber, cachedChapterTotalPageCount};
+}
+
+float EpubReaderActivity::bookFractionForSpine(const int spineIndex, const float chapterFraction) const {
+  if (!epub || epub->getBookSize() == 0 || spineIndex < 0) return 0.0f;
+  const float clampedChapter = std::clamp(chapterFraction, 0.0f, 1.0f);
+#ifdef ENABLE_CHINESE_VERSION
+  if (wereadBookId_[0] && wereadBookOptions_.cacheMode != WeReadStore::BookCacheMode::FullBook &&
+      spineIndex < epub->getSpineItemsCount()) {
+    uint32_t tocIdx = 0;
+    if (WeReadStore::parseGeneratedChapterHref(epub->getSpineItem(spineIndex).href, tocIdx)) {
+      if (tocIdx != wereadWordCacheToc_) {
+        uint64_t before = 0;
+        uint32_t chWords = 0;
+        uint64_t total = 0;
+        if (WeReadStore::computeBookWordRange(WeReadStore::tocPath(wereadBookId_), tocIdx, before, chWords, total)) {
+          wereadWordCacheToc_ = tocIdx;
+          wereadWordCacheBefore_ = before;
+          wereadWordCacheChapterWords_ = chWords;
+          wereadWordCacheTotal_ = total;
+        }
+      }
+      if (wereadWordCacheToc_ == tocIdx && wereadWordCacheTotal_ > 0) {
+        const double num = static_cast<double>(wereadWordCacheBefore_) +
+                           static_cast<double>(wereadWordCacheChapterWords_) * clampedChapter;
+        return std::clamp(static_cast<float>(num / static_cast<double>(wereadWordCacheTotal_)), 0.0f, 1.0f);
+      }
+      if (wereadBookOptions_.totalChapters > 0) {
+        return std::clamp((static_cast<float>(tocIdx) + clampedChapter) /
+                              static_cast<float>(wereadBookOptions_.totalChapters),
+                          0.0f, 1.0f);
+      }
+    }
+  }
+#endif
+  return std::clamp(epub->calculateProgress(spineIndex, clampedChapter), 0.0f, 1.0f);
 }
 
 float EpubReaderActivity::bookProgressFor(const ChapterPosition& position, const bool includeCurrentPage) const {
@@ -554,7 +690,7 @@ float EpubReaderActivity::bookProgressFor(const ChapterPosition& position, const
   if (includeCurrentPage) ++readingPosition.pageIndex;
   // The page index can run past the chapter's estimated total while it is still
   // building, so the fraction is clamped before the cast.
-  return std::clamp(epub->calculateProgress(spineIndex, readingPosition.chapterFraction()), 0.0f, 1.0f);
+  return bookFractionForSpine(spineIndex, readingPosition.chapterFraction());
 }
 
 int EpubReaderActivity::bookPercentFor(const ChapterPosition& position) const {
@@ -1119,6 +1255,14 @@ void EpubReaderActivity::loop() {
 #endif
 
   if (!updateChapterBuild()) return;
+
+#ifdef ENABLE_CHINESE_VERSION
+  if (autoPullState_ != AutoPullState::Idle && autoPullState_ != AutoPullState::Done && overlay == Overlay::None &&
+      !overlayPopup.isActive()) {
+    stepWeReadAutoPull();
+    if (autoPullState_ == AutoPullState::ConnectingWifi || autoPullState_ == AutoPullState::Syncing) return;
+  }
+#endif
 
   const bool atEndOfBook = currentSpineIndex > 0 && currentSpineIndex >= epub->getSpineItemsCount();
   clearEndOfBookOptionsIfNeeded();
@@ -1943,7 +2087,7 @@ bool EpubReaderActivity::launchWeReadSync() {
   const float chapterFraction = localPosition.totalPages > 1
                                     ? static_cast<float>(localPosition.pageNumber) / (localPosition.totalPages - 1)
                                     : 0.0f;
-  const float localFraction = epub->calculateProgress(localPosition.spineIndex, chapterFraction);
+  const float localFraction = bookFractionForSpine(localPosition.spineIndex, chapterFraction);
   std::string savedEpubPath = epub->getPath();
 
   if (!saveProgress(currentSpineIndex, currentPage, totalPages)) {
@@ -2075,6 +2219,12 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
       lastPageTurnTime = millis();
       return true;
     } else {
+#ifdef ENABLE_CHINESE_VERSION
+      if (canWeReadOnlineSlideForward()) {
+        promptWeReadOnlineSlide(true);
+        return false;
+      }
+#endif
       currentSpineIndex = epub->getSpineItemsCount();
       lastPageTurnTime = millis();
       return true;
@@ -2097,6 +2247,12 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
       lastPageTurnTime = millis();
       return true;
     }
+#ifdef ENABLE_CHINESE_VERSION
+    if (canWeReadOnlineSlideBackward()) {
+      promptWeReadOnlineSlide(false);
+      return false;
+    }
+#endif
   }
   return false;
 }
@@ -2110,9 +2266,15 @@ bool EpubReaderActivity::skipPages(int amount) {
   }
   bleturner::acknowledgeLinkNote();
   if (amount > 0) {
+    const int next = epub->getNextLinearSpineIndex(currentSpineIndex);
+#ifdef ENABLE_CHINESE_VERSION
+    if (next < 0 && canWeReadOnlineSlideForward()) {
+      promptWeReadOnlineSlide(true);
+      return false;
+    }
+#endif
     RenderLock lock;
     nextPageNumber = 0;
-    const int next = epub->getNextLinearSpineIndex(currentSpineIndex);
     currentSpineIndex = next >= 0 ? next : epub->getSpineItemsCount();
     section.reset();
     return true;
@@ -2127,6 +2289,12 @@ bool EpubReaderActivity::skipPages(int amount) {
       section.reset();
       return true;
     }
+#ifdef ENABLE_CHINESE_VERSION
+    if (canWeReadOnlineSlideBackward()) {
+      promptWeReadOnlineSlide(false);
+      return false;
+    }
+#endif
   }
   return false;
 }
@@ -2773,8 +2941,7 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
   }
   if (epub->getBookSize() > 0 && pageCount > 0) {
     const float chapterProgress = static_cast<float>(currentPage + 1) / static_cast<float>(pageCount);
-    progressPercent =
-        clampPercent(static_cast<int>(epub->calculateProgress(spineIndex, chapterProgress) * 100.0f + 0.5f));
+    progressPercent = clampPercent(static_cast<int>(bookFractionForSpine(spineIndex, chapterProgress) * 100.0f + 0.5f));
   }
 
   std::optional<uint32_t> offset;
@@ -2793,16 +2960,344 @@ bool EpubReaderActivity::saveProgress(int spineIndex, int currentPage, int pageC
   const std::string chapterTitle = spineIndex == currentSpineIndex && !Txt::isTxtOrMd(epub->getPath()) && tocIndex >= 0
                                        ? epub->getTocItem(tocIndex).title
                                        : getStatsChapterTitle(*epub, spineIndex, offset, &chapterProgress);
-  READING_STATS.updateProgress(static_cast<uint8_t>(progressPercent), progressPercent >= 100, chapterTitle,
-                               chapterProgress);
+  bool bookCompleted = progressPercent >= 100;
+#ifdef ENABLE_CHINESE_VERSION
+  if (isWeReadPartialWindow()) bookCompleted = false;
+#endif
+  READING_STATS.updateProgress(static_cast<uint8_t>(progressPercent), bookCompleted, chapterTitle, chapterProgress);
   const bool saved = EpubReaderUtils::saveProgress(*epub, spineIndex, currentPage, pageCount, offset);
 #ifdef ENABLE_CHINESE_VERSION
-  if (saved && clearInitialProgressAfterSave_ && WeReadStore::clearInitialProgress(wereadBookId_)) {
-    clearInitialProgressAfterSave_ = false;
+  if (saved && wereadBookId_[0]) {
+    uint32_t tocIdx = 0;
+    if (spineIndex >= 0 && spineIndex < epub->getSpineItemsCount() &&
+        WeReadStore::parseGeneratedChapterHref(epub->getSpineItem(spineIndex).href, tocIdx)) {
+      wereadLastTocIndex_ = tocIdx;
+      wereadLastVisibleOffset_ = offset.value_or(0);
+    }
+    const float chapterProg =
+        pageCount > 0 ? static_cast<float>(currentPage + 1) / static_cast<float>(pageCount) : 0.0f;
+    const float bookFrac = bookFractionForSpine(spineIndex, chapterProg);
+    wereadLastFractionMillionths_ = static_cast<uint32_t>(bookFrac * 1000000.0f + 0.5f);
+    if (!clearInitialProgressAfterSave_) {
+      wereadSyncDirty_ = true;
+    }
+    if (clearInitialProgressAfterSave_ && WeReadStore::clearInitialProgress(wereadBookId_)) {
+      clearInitialProgressAfterSave_ = false;
+    }
   }
 #endif
   return saved;
 }
+
+#ifdef ENABLE_CHINESE_VERSION
+bool EpubReaderActivity::isWeReadOnlineWindow() const {
+  return wereadBookId_[0] != '\0' && wereadBookOptions_.cacheMode == WeReadStore::BookCacheMode::OnlineWindow;
+}
+
+bool EpubReaderActivity::isWeReadPartialWindow() const {
+  return isWeReadOnlineWindow() && wereadBookOptions_.totalChapters > 0 &&
+         wereadBookOptions_.lastChapter + 1 < wereadBookOptions_.totalChapters;
+}
+
+bool EpubReaderActivity::canWeReadOnlineSlideForward() const { return isWeReadPartialWindow(); }
+
+bool EpubReaderActivity::canWeReadOnlineSlideBackward() const {
+  return isWeReadOnlineWindow() && wereadBookOptions_.firstChapter > 0;
+}
+
+bool EpubReaderActivity::launchWeReadOnlineWindow(const uint32_t anchorChapter,
+                                                  const WeReadStore::OnlineWindowAlign align) {
+  if (!wereadBookId_[0] || !epub) return false;
+  WeReadStore::ShelfRecord shelfBook;
+  if (!WeReadStore::findShelfBookById(wereadBookId_, shelfBook)) {
+    LOG_ERR("WR", "Online window fetch failed: book %s not found on shelf", wereadBookId_);
+    return false;
+  }
+  const int currentPage = section ? section->currentPage : nextPageNumber;
+  const int totalPages = section ? section->estimatedTotalPages() : cachedChapterTotalPageCount;
+  saveProgress(currentSpineIndex, currentPage, totalPages);
+  flushWeReadSyncState();
+  READING_STATS.saveToFile();
+  auto fetch = makeUniqueNoThrow<WeReadActivity>(renderer, mappedInput, shelfBook, anchorChapter, align);
+  if (!fetch) {
+    LOG_ERR("WR", "OOM: WeReadActivity online window (%u bytes)", static_cast<unsigned>(sizeof(WeReadActivity)));
+    return false;
+  }
+  {
+    RenderLock lock;
+    if (section) nextPageNumber = section->currentPage;
+    ImageBlock::setExtractor(nullptr, nullptr);
+    section.reset();
+    epub.reset();
+  }
+  activityManager.replaceActivity(std::move(fetch));
+  return true;
+}
+
+bool EpubReaderActivity::promptWeReadOnlineSlide(const bool forward) {
+  if (!isWeReadOnlineWindow()) return false;
+  char headline[48];
+  const uint32_t shownChapter = forward ? (wereadBookOptions_.lastChapter + 1) : (wereadBookOptions_.firstChapter + 1);
+  snprintf(headline, sizeof(headline), "%u / %u", static_cast<unsigned>(shownChapter),
+           static_cast<unsigned>(wereadBookOptions_.totalChapters));
+  const char* options[2] = {
+      I18N.get(forward ? StrId::STR_WEREAD_LOAD_NEXT_CHAPTERS : StrId::STR_WEREAD_LOAD_PREV_CHAPTERS),
+      I18N.get(StrId::STR_CANCEL),
+  };
+  overlayPopup.show(I18N.get(StrId::STR_WEREAD_ONLINE_READING), headline, options, 2, 0, [this, forward](const int idx) {
+    if (idx != 0) return;
+    if (forward && canWeReadOnlineSlideForward()) {
+      launchWeReadOnlineWindow(wereadBookOptions_.lastChapter + 1, WeReadStore::OnlineWindowAlign::OverlapPrevious);
+    } else if (!forward && canWeReadOnlineSlideBackward()) {
+      launchWeReadOnlineWindow(wereadBookOptions_.firstChapter - 1,
+                               WeReadStore::OnlineWindowAlign::BackwardOverlapNext);
+    }
+  });
+  paintOverlayPopup();
+  return true;
+}
+
+void EpubReaderActivity::flushWeReadSyncState() {
+  if (!wereadBookId_[0] || !wereadSyncDirty_ || !epub) return;
+  const std::string bookDir = WeReadStore::bookDirectory(wereadBookId_);
+  WeReadStore::SyncState state;
+  WeReadStore::loadSyncState(bookDir, state);
+  uint32_t resolvedOffset = wereadLastVisibleOffset_;
+  // Map visible offset to native UTF-16 offset when this generated chapter exists in the EPUB.
+  for (int spine = 0; spine < epub->getSpineItemsCount(); ++spine) {
+    uint32_t tocIdx = 0;
+    if (!WeReadStore::parseGeneratedChapterHref(epub->getSpineItem(spine).href, tocIdx) ||
+        tocIdx != wereadLastTocIndex_) {
+      continue;
+    }
+    const std::string tmpPath = epub->getCachePath() + "/weread-sync-map.part";
+    if (Storage.exists(tmpPath.c_str())) Storage.remove(tmpPath.c_str());
+    if (epub->extractItemToFile(epub->getSpineItem(spine).href, tmpPath)) {
+      uint32_t nativeOffset = 0;
+      if (WeReadXhtmlCodec::visibleToNativeOffset(tmpPath, wereadLastVisibleOffset_, nativeOffset)) {
+        resolvedOffset = nativeOffset;
+      }
+      Storage.remove(tmpPath.c_str());
+    }
+    break;
+  }
+  state.flags |= WeReadStore::kSyncFlagLocalDirty;
+  state.localTocIndex = wereadLastTocIndex_;
+  state.localChapterOffset = resolvedOffset;
+  if (state.baselineUpdateTime == 0) state.baselineMillionths = wereadLastFractionMillionths_;
+  if (WeReadStore::saveSyncState(bookDir, state)) {
+    wereadSyncDirty_ = false;
+  }
+}
+
+void EpubReaderActivity::cancelWeReadAutoPull(const bool repaint) {
+  if (autoPullOp_) {
+    autoPullOp_->cancel();
+    autoPullOp_->reset();
+    autoPullOp_.reset();
+  }
+  if (autoPullStartedWifi_ && !WeReadTimeSync::ownsWifi() && WiFi.getMode() != WIFI_MODE_NULL) {
+    WiFi.disconnect(false);
+    WiFi.mode(WIFI_OFF);
+  }
+  autoPullStartedWifi_ = false;
+  if (autoPullState_ == AutoPullState::ConnectingWifi || autoPullState_ == AutoPullState::Syncing ||
+      autoPullState_ == AutoPullState::Eligible) {
+    autoPullState_ = AutoPullState::Done;
+    if (repaint) requestUpdate();
+  }
+}
+
+bool EpubReaderActivity::applyWeReadRemoteInPlace(const WeReadProtocol::RemoteProgress& remote) {
+  if (!epub || !wereadBookId_[0]) return false;
+  uint32_t remoteTocIndex = 0;
+  float chapterFraction = 0.0f;
+  float bookFraction = std::clamp(remote.percent / 100.0f, 0.0f, 1.0f);
+  int exactSpineIndex = -1;
+  bool preciseRemote = false;
+  bool canonicalRemote = false;
+  WeReadStore::BookOptions options;
+  const std::string bookDir = WeReadStore::bookDirectory(wereadBookId_);
+  if (WeReadStore::loadBookOptions(bookDir, options) && remote.hasChapterOffset &&
+      WeReadStore::mapChapterToPosition(WeReadStore::tocPath(wereadBookId_), remote.chapterUid, remote.chapterOffset,
+                                        remoteTocIndex, chapterFraction, bookFraction)) {
+    canonicalRemote = true;
+    for (int spine = 0; spine < epub->getSpineItemsCount(); ++spine) {
+      uint32_t tocIdx = 0;
+      if (WeReadStore::parseGeneratedChapterHref(epub->getSpineItem(spine).href, tocIdx) && tocIdx == remoteTocIndex) {
+        exactSpineIndex = spine;
+        preciseRemote = true;
+        break;
+      }
+    }
+  }
+  if (preciseRemote && exactSpineIndex >= 0) {
+    std::optional<uint32_t> resolvedVisible;
+    const std::string tmpPath = epub->getCachePath() + "/weread-pull-map.part";
+    if (Storage.exists(tmpPath.c_str())) Storage.remove(tmpPath.c_str());
+    if (epub->extractItemToFile(epub->getSpineItem(exactSpineIndex).href, tmpPath)) {
+      uint32_t vis = 0;
+      if (WeReadXhtmlCodec::nativeToVisibleOffset(tmpPath, remote.chapterOffset, vis)) {
+        resolvedVisible = vis;
+      }
+      Storage.remove(tmpPath.c_str());
+    }
+    RenderLock lock;
+    currentSpineIndex = cachedSpineIndex = exactSpineIndex;
+    nextPageNumber = 0;
+    cachedChapterTotalPageCount = 0;
+    cachedVisibleTextOffset = resolvedVisible;
+    pendingSpineProgress = chapterFraction;
+    pendingPercentJump = !resolvedVisible.has_value();
+    section.reset();
+  } else if (isWeReadOnlineWindow()) {
+    if (canonicalRemote) {
+      return launchWeReadOnlineWindow(remoteTocIndex, WeReadStore::OnlineWindowAlign::Forward);
+    }
+    return false;
+  } else if (!jumpToFraction(bookFraction)) {
+    return false;
+  }
+  WeReadStore::SyncState state;
+  WeReadStore::loadSyncState(bookDir, state);
+  state.flags = 0;
+  if (remote.hasUpdateTime) state.baselineUpdateTime = remote.updateTime;
+  if (remote.hasChapterOffset) {
+    state.baselineChapterOffset = remote.chapterOffset;
+    if (remote.chapterUid[0]) {
+      strncpy(state.baselineChapterUid, remote.chapterUid, sizeof(state.baselineChapterUid) - 1);
+      state.baselineChapterUid[sizeof(state.baselineChapterUid) - 1] = '\0';
+    }
+  }
+  state.baselineMillionths = static_cast<uint32_t>(std::clamp(bookFraction, 0.0f, 1.0f) * 1000000.0f + 0.5f);
+  state.localTocIndex = preciseRemote ? remoteTocIndex : 0;
+  state.localChapterOffset = remote.hasChapterOffset ? remote.chapterOffset : 0;
+  WeReadStore::saveSyncState(bookDir, state);
+  wereadSyncDirty_ = false;
+  requestUpdate();
+  return true;
+}
+
+void EpubReaderActivity::stepWeReadAutoPull() {
+  constexpr unsigned long kAutoPullWifiTimeoutMs = 5000UL;
+  constexpr unsigned long kAutoPullTotalBudgetMs = 8000UL;
+  if (!epub || !wereadBookId_[0]) {
+    autoPullState_ = AutoPullState::Done;
+    return;
+  }
+  if (autoPullState_ == AutoPullState::Eligible) {
+    if (!pageRendered.load(std::memory_order_acquire) || (section && section->isBuilding())) return;
+    if (WiFi.status() == WL_CONNECTED) {
+      autoPullStartedWifi_ = false;
+      autoPullStartedAt_ = millis();
+      autoPullState_ = AutoPullState::ConnectingWifi;
+    } else {
+      WIFI_STORE.loadFromFile();
+      const auto cred = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+      if (!cred) {
+        autoPullState_ = AutoPullState::Done;
+        return;
+      }
+      GUI.drawPopup(renderer, tr(STR_FETCH_PROGRESS));
+      WiFi.mode(WIFI_STA);
+      WiFi.begin(cred->ssid.c_str(), cred->password.c_str());
+      autoPullStartedWifi_ = true;
+      autoPullStartedAt_ = millis();
+      autoPullWifiDeadline_ = autoPullStartedAt_ + kAutoPullWifiTimeoutMs;
+      autoPullState_ = AutoPullState::ConnectingWifi;
+      return;
+    }
+  }
+
+  int tapX = 0, tapY = 0;
+  if (anyButtonPressed() || mappedInput.wasAnyReleased() || mappedInput.wasScreenTapped(tapX, tapY)) {
+    LOG_INF("WRAuto", "Auto-Pull skipped by user input");
+    cancelWeReadAutoPull(true);
+    return;
+  }
+
+  if (autoPullState_ == AutoPullState::ConnectingWifi) {
+    if (WiFi.status() != WL_CONNECTED) {
+      if (static_cast<long>(millis() - autoPullWifiDeadline_) >= 0) {
+        WeReadAutoSync::noteAutoWifiJoinFailed();
+        LOG_INF("WRAuto", "Auto-Pull Wi-Fi join timed out; staying on local page");
+        cancelWeReadAutoPull(true);
+      }
+      return;
+    }
+    WeReadAutoSync::noteAutoWifiJoinSucceeded();
+    autoPullOp_ = makeUniqueNoThrow<WeReadClient::Operation>();
+    if (!autoPullOp_) {
+      cancelWeReadAutoPull(true);
+      return;
+    }
+    const CrossPointPosition localPos = getReadingPosition();
+    const float chapterFrac =
+        localPos.totalPages > 1 ? static_cast<float>(localPos.pageNumber) / (localPos.totalPages - 1) : 0.0f;
+    const float localFrac = bookFractionForSpine(localPos.spineIndex, chapterFrac);
+    const auto ctx = WeReadProgressSyncActivity::makeContext(*epub, wereadBookId_, localFrac, localPos);
+    WeReadClient::ProgressSyncInput input;
+    input.localFraction = ctx.localFraction;
+    input.localTocIndex = ctx.localTocIndex;
+    input.localOffset = ctx.localOffset;
+    input.localOffsetBasis = ctx.localOffsetBasis;
+    if (!autoPullOp_->beginProgressSync(wereadBookId_, input, WeReadClient::ProgressSyncMode::AutoPull)) {
+      cancelWeReadAutoPull(true);
+      return;
+    }
+    autoPullState_ = AutoPullState::Syncing;
+    return;
+  }
+
+  if (autoPullState_ == AutoPullState::Syncing) {
+    if ((millis() - autoPullStartedAt_) >= kAutoPullTotalBudgetMs) {
+      LOG_INF("WRAuto", "Auto-Pull timed out; staying on local page");
+      cancelWeReadAutoPull(true);
+      return;
+    }
+    const auto ev = autoPullOp_->step();
+    if (ev == WeReadClient::Operation::Event::None || ev == WeReadClient::Operation::Event::Authenticated) return;
+    const auto result = autoPullOp_->progressSyncResult();
+    const bool ok = (ev == WeReadClient::Operation::Event::Complete);
+    cancelWeReadAutoPull(false);
+    if (!ok) {
+      requestUpdate();
+      return;
+    }
+    if (result.outcome == WeReadClient::ProgressSyncOutcome::ApplyRemote) {
+      if (!applyWeReadRemoteInPlace(result.remote)) requestUpdate();
+      return;
+    }
+    if (result.outcome == WeReadClient::ProgressSyncOutcome::SelectionRequired) {
+      autoPullConflictRemote_ = result.remote;
+      std::vector<std::string> labels;
+      labels.reserve(2);
+      labels.emplace_back(tr(STR_APPLY_REMOTE));
+      labels.emplace_back(tr(STR_UPLOAD_LOCAL));
+      overlayPopup.show(StrId::STR_WEREAD_PROGRESS_CHANGED, labels, 0, [this](const int idx) {
+        if (idx == 0) {
+          applyWeReadRemoteInPlace(autoPullConflictRemote_);
+        } else if (idx == 1) {
+          const std::string bookDir = WeReadStore::bookDirectory(wereadBookId_);
+          WeReadStore::SyncState state;
+          WeReadStore::loadSyncState(bookDir, state);
+          if (autoPullConflictRemote_.hasUpdateTime) {
+            state.baselineUpdateTime = autoPullConflictRemote_.updateTime;
+          }
+          state.flags = static_cast<uint8_t>((state.flags & ~WeReadStore::kSyncFlagConflictPending) |
+                                             WeReadStore::kSyncFlagLocalDirty);
+          WeReadStore::saveSyncState(bookDir, state);
+          wereadSyncDirty_ = true;
+          flushWeReadSyncState();
+        }
+      });
+      paintOverlayPopup();
+      return;
+    }
+    requestUpdate();
+  }
+}
+#endif
 
 void EpubReaderActivity::rememberCurrentContentOffset(const bool preserveRotationAnchor) {
   if (!preserveRotationAnchor) rotationAnchor.reset();
@@ -4928,10 +5423,13 @@ ScreenshotInfo EpubReaderActivity::getScreenshotInfo() const {
       info.progressPercent = bookPercentFor(position);
       // 100 only on the last page of a fully laid-out chapter: rounding must not
       // report a long book finished early. Without the section that is unknown.
-      const bool lastPage = section && currentSpineIndex == epub->getSpineItemsCount() - 1 && !section->isBuilding() &&
-                            !section->isPartial() && position.displayPage() >= position.totalPages;
+      bool lastPage = section && currentSpineIndex == epub->getSpineItemsCount() - 1 && !section->isBuilding() &&
+                      !section->isPartial() && position.displayPage() >= position.totalPages;
+#ifdef ENABLE_CHINESE_VERSION
+      if (isWeReadPartialWindow()) lastPage = false;
+#endif
       const float chapterEnd = static_cast<float>(position.displayPage()) / static_cast<float>(position.totalPages);
-      const int endPct = static_cast<int>(epub->calculateProgress(currentSpineIndex, chapterEnd) * 100.0f);
+      const int endPct = static_cast<int>(bookFractionForSpine(currentSpineIndex, chapterEnd) * 100.0f);
       info.endProgressPercent = lastPage ? 100 : std::clamp(endPct, 0, 99);
     }
   }

@@ -818,5 +818,125 @@ bool start(const Source& source, const char* account) {
   xTaskNotify(task, 0, eIncrement);
   return true;
 }
+
+bool hasPendingServiceTime(const Source& source, const char* account) {
+  if (!WeReadTime::ServiceClient::configured() || !account || !*account || !source.days || !source.count ||
+      source.count > 4096) {
+    return false;
+  }
+  Accounting audit;
+  Totals totals;
+  if (!audit.audit(source, account, totals)) return false;
+  return totals.pending > 0 || totals.servicePending > 0;
+}
+
+bool handoffServiceOnSession(const Source& source, const char* account, WeReadHttpClient::Session* session,
+                             const int timeoutMs, const unsigned long deadlineMs) {
+  if (!WeReadTime::ServiceClient::configured() || !account || !*account || !source.book || !*source.book ||
+      !source.source || !*source.source || !source.days || !source.count || source.count > 4096) {
+    return false;
+  }
+  if (static_cast<long>(millis() - deadlineMs) >= 0) return false;
+
+  Accounting audit;
+  Totals totals;
+  if (!audit.audit(source, account, totals)) return false;
+  if (totals.pending == 0 && totals.servicePending == 0) return true;
+
+  WeReadTime::ServiceClient client;
+  client.setSession(session);
+  client.setTimeoutMs(timeoutMs);
+  if (!client.connect(account) || !client.supportsBatch()) return false;
+
+  WeReadTime::SdByteLog log;
+  WeReadTime::SdByteLog serviceLog;
+  memory::ByteBuffer serviceStorage;
+  if (memory::psramHasHeadroom(sizeof(ServiceWorkspace), sizeof(ServiceWorkspace), 32 * 1024))
+    serviceStorage = memory::makePsramByteBufferNoThrow(sizeof(ServiceWorkspace));
+  std::unique_ptr<ServiceWorkspace> internalService;
+  if (!serviceStorage &&
+      memory::hasAllocationHeadroom(ESP.getFreeHeap(), ESP.getMaxAllocHeap(), sizeof(ServiceWorkspace),
+                                    sizeof(ServiceWorkspace), 64 * 1024, 16 * 1024))
+    internalService = makeUniqueNoThrow<ServiceWorkspace>(serviceLog);
+  if (!serviceStorage && !internalService) {
+    LOG_ERR("WRTime", "OOM: sleep service batch workspace");
+    return false;
+  }
+  auto* workspace = serviceStorage ? new (serviceStorage.get()) ServiceWorkspace(serviceLog) : internalService.get();
+  auto& service = workspace->journal;
+  auto& batch = workspace->batch;
+  ScopedCleanup serviceCleanup{[&] {
+    if (serviceStorage) workspace->~ServiceWorkspace();
+  }};
+
+  WeReadTime::PacedLedger ledger;
+  const auto loadDay = [&](const uint32_t day) {
+    if (!log.configure(account, source.book, source.source, day, WeReadTime::SdByteLog::Format::Paced30)) return false;
+    uint64_t length = 0;
+    uint8_t frame[WeReadTime::PacedLedger::kSize];
+    if (log.size(length) != WeReadTime::ByteLog::ReadState::Ready || length < sizeof(frame) ||
+        !log.read(length - sizeof(frame), frame, sizeof(frame)) || !ledger.decode(frame) ||
+        ledger.state() != WeReadTime::PacedLedger::State::Idle ||
+        !serviceLog.configure(account, source.book, source.source, day, WeReadTime::SdByteLog::Format::Service) ||
+        !service.open(ledger.identity(), ledger.measuredMs() / 1000 - ledger.remaining(), ledger.measuredMs() / 1000) ||
+        !service.matchesDevice(client.device())) {
+      return false;
+    }
+    return true;
+  };
+  const auto expired = [&] { return static_cast<long>(millis() - deadlineMs) >= 0; };
+  const auto flush = [&] {
+    if (!batch.count) return true;
+    if (expired()) return false;
+    const auto result = client.exchangeBatch(ledger.identity(), batch);
+    using R = WeReadTime::ServiceClient::Result;
+    if (result == R::Full || result == R::Failed) return false;
+    const auto now = std::time(nullptr);
+    for (size_t i = 0; i < batch.count; ++i) {
+      const auto& item = batch.items[i];
+      if (!loadDay(item.day) || !service.select(item.start, item.end) ||
+          !service.accept(item.receipt == WeReadTime::ServiceBatch::Receipt::Confirmed, item.receivedCredit,
+                          now > 0 ? uint64_t(now) : 0)) {
+        return false;
+      }
+    }
+    batch.count = 0;
+    return true;
+  };
+  const auto collect = [&](const uint32_t day) {
+    if (!batch.add(day, service)) return false;
+    return batch.count < WeReadTime::ServiceBatch::kMaxItems || flush();
+  };
+
+  bool recoveredTail = false;
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    if (pass && !recoveredTail) break;
+    for (size_t index = 0; index < source.count; ++index) {
+      if (expired()) return false;
+      const uint32_t day = source.days[index].dayOrdinal;
+      if (!loadDay(day)) return false;
+      if (!pass) {
+        uint64_t cursor = 0;
+        for (unsigned queries = 0; queries < 4 && service.selectAccepted(cursor); ++queries) {
+          cursor = service.end();
+          if (!collect(day)) return false;
+        }
+      }
+      if (service.selectReserved()) {
+        recoveredTail |= service.end() < ledger.measuredMs() / 1000;
+        if (!collect(day)) return false;
+      } else if (ledger.remaining() > service.owned()) {
+        if (!service.capacity() && batch.count) {
+          if (!flush() || !loadDay(day)) return false;
+        }
+        if (!service.capacity()) return false;
+        if (!service.reserve(client.device())) return false;
+        if (!collect(day)) return false;
+      }
+    }
+    if (!flush()) return false;
+  }
+  return true;
+}
 }  // namespace WeReadTimeSync
 #endif

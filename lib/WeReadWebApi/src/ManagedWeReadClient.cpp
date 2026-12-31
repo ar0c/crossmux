@@ -45,7 +45,8 @@ bool ManagedWeReadClient::loadAccount(WeReadStore::Session& session) {
 WeReadHttpClient::Result ManagedWeReadClient::request(const char* path, const uint8_t* body, size_t length,
                                                       uint8_t* buffer, size_t size,
                                                       const WeReadHttpClient::DataCallback& sink, int& status,
-                                                      uint32_t* nextCursor) const {
+                                                      uint32_t* nextCursor, WeReadHttpClient::Session* session,
+                                                      const int timeoutMs) const {
   char url[256], auth[144];
   WeReadTime::ServiceClient service;
   if (!path || !buffer || !size || !account_ || !device_ || !service.configure(account_) ||
@@ -64,7 +65,7 @@ WeReadHttpClient::Result ManagedWeReadClient::request(const char* path, const ui
   options.headerCount = 3;
   options.readBuffer = buffer;
   options.readBufferSize = size;
-  options.timeoutMs = 80000;
+  options.timeoutMs = timeoutMs > 0 ? timeoutMs : 80000;
   if (nextCursor) *nextCursor = UINT32_MAX;
   const auto onHeader = [nextCursor](const char* key, const char* value) {
     if (!nextCursor || strcasecmp(key, "X-Next-Cursor")) return;
@@ -88,7 +89,8 @@ WeReadHttpClient::Result ManagedWeReadClient::request(const char* path, const ui
       file.flush();
     }
   }
-  const auto result = WeReadHttpClient::requestVerified(url, options, sink, onHeader, status);
+  const auto result = session ? WeReadHttpClient::request(*session, url, options, sink, onHeader, status)
+                              : WeReadHttpClient::requestVerified(url, options, sink, onHeader, status);
   char record[256];
   const int written = snprintf(record, sizeof(record),
                                "{\"version\":1,\"operation\":\"%s\",\"http\":%d,\"result\":%d,\"stage\":%u,\"error\":%"
@@ -107,7 +109,7 @@ WeReadHttpClient::Result ManagedWeReadClient::request(const char* path, const ui
   return result;
 }
 bool ManagedWeReadClient::metadata(const char* path, const uint8_t* body, size_t length, uint8_t* buffer, size_t size,
-                                   Metadata& out) const {
+                                   Metadata& out, WeReadHttpClient::Session* session, const int timeoutMs) const {
   out = {};
   Parse p{&out};
   JsonCallbacks cb{};
@@ -240,7 +242,7 @@ bool ManagedWeReadClient::metadata(const char* path, const uint8_t* body, size_t
         parser.feed(reinterpret_cast<const char*>(b), n);
         return !p.bad && !parser.hasError();
       },
-      status);
+      status, nullptr, session, timeoutMs);
   parser.feed(" ", 1);
   {
     char record[192];
@@ -269,10 +271,12 @@ bool ManagedWeReadClient::metadata(const char* path, const uint8_t* body, size_t
   return true;
 }
 bool ManagedWeReadClient::connect(uint8_t* buffer, size_t size, char* account, size_t accountSize, char* device,
-                                  size_t deviceSize) {
+                                  size_t deviceSize, WeReadHttpClient::Session* session, const int timeoutMs) {
   WeReadStore::Session owner;
   if (!loadAccount(owner)) return false;
   WeReadTime::ServiceClient service;
+  service.setSession(session);
+  if (timeoutMs > 0 && timeoutMs < 15000) service.setTimeoutMs(timeoutMs);
   if (!service.connect(nullptr)) return false;
   if (!account || !device || strlen(service.account()) >= accountSize || strlen(service.device()) >= deviceSize)
     return false;
@@ -281,7 +285,7 @@ bool ManagedWeReadClient::connect(uint8_t* buffer, size_t size, char* account, s
   account_ = account;
   device_ = device;
   Metadata meta;
-  if (!metadata("/api/v2/device/status", nullptr, 0, buffer, size, meta)) return false;
+  if (!metadata("/api/v2/device/status", nullptr, 0, buffer, size, meta, session, timeoutMs)) return false;
   // Persistent identity-only marker prevents direct/QR fallback when config is
   // subsequently removed. The existing local web Session file is untouched.
   HalFile file;

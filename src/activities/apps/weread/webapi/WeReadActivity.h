@@ -15,6 +15,15 @@ struct Rect;
 class WeReadActivity final : public Activity {
  public:
   WeReadActivity(GfxRenderer& renderer, MappedInputManager& mappedInput) : Activity("WeRead", renderer, mappedInput) {}
+  WeReadActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, const WeReadStore::ShelfRecord& book,
+                 uint32_t anchorChapter, WeReadStore::OnlineWindowAlign align)
+      : Activity("WeRead", renderer, mappedInput),
+        pendingBook_(book),
+        downloadChapterScope_(WeReadClient::DownloadOptions::ChapterScope::OnlineWindow),
+        downloadOnlineAlign_(align),
+        downloadHasAnchor_(true),
+        downloadAnchorChapter_(anchorChapter),
+        launchOnlineWindowOnEnter_(true) {}
 
   void onEnter() override;
   void onExit() override;
@@ -100,6 +109,10 @@ class WeReadActivity final : public Activity {
   WeReadStore::ImagePolicy detailSavedImagePolicy_ = WeReadStore::ImagePolicy::Embed;
   WeReadClient::DownloadOptions::ChapterScope downloadChapterScope_ =
       WeReadClient::DownloadOptions::ChapterScope::WholeBook;
+  WeReadStore::OnlineWindowAlign downloadOnlineAlign_ = WeReadStore::OnlineWindowAlign::Forward;
+  bool downloadHasAnchor_ = false;
+  uint32_t downloadAnchorChapter_ = 0;
+  bool launchOnlineWindowOnEnter_ = false;
   bool detailLoaded_ = false;
   bool detailLoadFailed_ = false;
   bool detailOptionsKnown_ = false;

@@ -20,12 +20,14 @@ class ManagedWeReadClient {
   };
   static bool required();
   static bool loadAccount(WeReadStore::Session& session);
-  bool connect(uint8_t* buffer, size_t size, char* account, size_t accountSize, char* device, size_t deviceSize);
+  bool connect(uint8_t* buffer, size_t size, char* account, size_t accountSize, char* device, size_t deviceSize,
+               WeReadHttpClient::Session* session = nullptr, int timeoutMs = 80000);
   WeReadHttpClient::Result request(const char* path, const uint8_t* body, size_t length, uint8_t* buffer, size_t size,
                                    const WeReadHttpClient::DataCallback& sink, int& status,
-                                   uint32_t* nextCursor = nullptr) const;
-  bool metadata(const char* path, const uint8_t* body, size_t length, uint8_t* buffer, size_t size,
-                Metadata& out) const;
+                                   uint32_t* nextCursor = nullptr, WeReadHttpClient::Session* session = nullptr,
+                                   int timeoutMs = 80000) const;
+  bool metadata(const char* path, const uint8_t* body, size_t length, uint8_t* buffer, size_t size, Metadata& out,
+                WeReadHttpClient::Session* session = nullptr, int timeoutMs = 80000) const;
   static bool resourceID(const char* url, char out[65]);
 
  private:

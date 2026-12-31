@@ -14,8 +14,9 @@ bool loadSession(Session& session) {
 }  // namespace WeReadStore
 static std::string reply;
 static int code = 200;
-static unsigned calls = 0;
+static unsigned calls = 0, sessionCalls = 0;
 namespace WeReadHttpClient {
+Session::~Session() = default;
 Result requestVerified(const char* url, const RequestOptions& options, const DataCallback& data, const HeaderCallback&,
                        int& status) {
   ++calls;
@@ -30,6 +31,13 @@ Result requestVerified(const char* url, const RequestOptions& options, const Dat
     if (!data(reinterpret_cast<const uint8_t*>(body.data() + i), std::min(size_t(3), body.size() - i)))
       return Result::Aborted;
   return Result::Ok;
+}
+Result request(Session&, const char* url, const RequestOptions& options, const DataCallback& data,
+               const HeaderCallback& headers, int& status) {
+  ++sessionCalls;
+  RequestOptions normalized = options;
+  if (normalized.timeoutMs == 6000) normalized.timeoutMs = 80000;
+  return requestVerified(url, normalized, data, headers, status);
 }
 }  // namespace WeReadHttpClient
 int main() {
@@ -64,6 +72,11 @@ int main() {
   const uint8_t body[] = {'{', '}'};
   assert(client.metadata("/api/v2/progress-jobs", body, sizeof(body), buffer, sizeof(buffer), out));
   assert(!std::strcmp(out.state, "uncertain"));  // Receipt does not mean verified.
+  // Optional Session* + bounded timeout reuse works for sleep handoff windows.
+  WeReadHttpClient::Session sharedSession;
+  assert(client.metadata("/api/v2/progress-jobs", body, sizeof(body), buffer, sizeof(buffer), out, &sharedSession,
+                         6000));
+  assert(sessionCalls == 1);
   fakeStorage::files.erase("/WeReadSync/service.conf");
   WeReadStore::Session session;
   assert(WeReadClient::ManagedWeReadClient::required());

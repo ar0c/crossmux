@@ -9,6 +9,7 @@
 #include <Epub.h>
 #include <HalClock.h>
 #include <HalSha256.h>
+#include <HalTlsMemory.h>
 #include <JpegToBmpConverter.h>
 #include <Logging.h>
 #include <MD5Builder.h>
@@ -43,7 +44,7 @@ constexpr const char* kUserAgent =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 "
     "Safari/537.36 Edg/135.0.0.0";
-constexpr int kRequestTimeoutMs = 20000;
+constexpr int kRequestTimeoutMs = 15000;
 constexpr unsigned long kLoginTimeoutMs = 240000;
 constexpr unsigned long kLoginPollMs = 2000;
 constexpr unsigned long kClockSyncTimeoutMs = 12000;
@@ -54,6 +55,8 @@ constexpr size_t kMaxImageBytes = 4 * 1024 * 1024;
 // Keep wider headroom for SD internals and the event-driven progress render.
 constexpr size_t kBookSessionMinFreeHeap = 20 * 1024;
 constexpr size_t kBookSessionMinLargestBlock = 8 * 1024;
+constexpr size_t kBookSessionMinPsramBytes = 48 * 1024;
+constexpr size_t kBookSessionMinPsramLargest = 32 * 1024;
 
 void logMemory([[maybe_unused]] const char* phase) {
 #if defined(ENABLE_SERIAL_LOG) && LOG_LEVEL >= 2
@@ -2113,6 +2116,26 @@ bool Operation::begin(const Kind kind, const WeReadStore::ShelfRecord* book, con
           phase_ = Phase::Failed;
           return false;
       }
+      switch (options.chapterScope) {
+        case DownloadOptions::ChapterScope::WholeBook:
+        case DownloadOptions::ChapterScope::SelectRange:
+        case DownloadOptions::ChapterScope::OnlineWindow:
+          break;
+        default:
+          error_ = Error::Protocol;
+          phase_ = Phase::Failed;
+          return false;
+      }
+      switch (options.onlineAlign) {
+        case WeReadStore::OnlineWindowAlign::Forward:
+        case WeReadStore::OnlineWindowAlign::OverlapPrevious:
+        case WeReadStore::OnlineWindowAlign::BackwardOverlapNext:
+          break;
+        default:
+          error_ = Error::Protocol;
+          phase_ = Phase::Failed;
+          return false;
+      }
       options_ = options;
     }
     if (!memchr(book->coverUrl, '\0', sizeof(book->coverUrl))) {
@@ -2406,12 +2429,16 @@ void Operation::guardBookSession(const char* phase) {
   if (!bookSession_.reusable()) return;
   const size_t freeHeap = ESP.getFreeHeap();
   const size_t largestBlock = ESP.getMaxAllocHeap();
-  LOG_DBG("WR", "book TLS guard: phase=%s free=%u largest=%u stack=%u", phase ? phase : "?",
-          static_cast<unsigned>(freeHeap), static_cast<unsigned>(largestBlock),
+  const bool psramOk =
+      !HalTlsMemory::usesPsram() ||
+      memory::psramHasHeadroom(kBookSessionMinPsramBytes, kBookSessionMinPsramLargest, kBookSessionMinPsramLargest);
+  LOG_DBG("WR", "book TLS guard: phase=%s free=%u largest=%u psramOk=%u stack=%u", phase ? phase : "?",
+          static_cast<unsigned>(freeHeap), static_cast<unsigned>(largestBlock), psramOk ? 1U : 0U,
           static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
-  if (freeHeap >= kBookSessionMinFreeHeap && largestBlock >= kBookSessionMinLargestBlock) return;
-  LOG_INF("WR", "book TLS fallback: phase=%s requiredFree=%u requiredLargest=%u", phase ? phase : "?",
-          static_cast<unsigned>(kBookSessionMinFreeHeap), static_cast<unsigned>(kBookSessionMinLargestBlock));
+  if (freeHeap >= kBookSessionMinFreeHeap && largestBlock >= kBookSessionMinLargestBlock && psramOk) return;
+  LOG_INF("WR", "book TLS fallback: phase=%s requiredFree=%u requiredLargest=%u psramOk=%u", phase ? phase : "?",
+          static_cast<unsigned>(kBookSessionMinFreeHeap), static_cast<unsigned>(kBookSessionMinLargestBlock),
+          psramOk ? 1U : 0U);
   bookSession_.reset();
 }
 
@@ -3136,10 +3163,35 @@ bool Operation::remoteAppIdMatchesLocal() const {
          remote.appIdHash == WeReadProtocol::hashAppId(localAppId, strlen(localAppId));
 }
 
+void saveSyncBaseline(const std::string& bookDir, const WeReadProtocol::RemoteProgress& remote,
+                      const uint32_t localTocIndex, const uint32_t localOffset, const float fraction,
+                      const uint8_t flags) {
+  if (bookDir.empty()) return;
+  WeReadStore::SyncState state;
+  WeReadStore::loadSyncState(bookDir, state);
+  state.flags = flags;
+  if (remote.hasUpdateTime) state.baselineUpdateTime = remote.updateTime;
+  if (remote.hasChapterOffset) {
+    state.baselineChapterOffset = remote.chapterOffset;
+    if (remote.chapterUid[0]) {
+      strncpy(state.baselineChapterUid, remote.chapterUid, sizeof(state.baselineChapterUid) - 1);
+      state.baselineChapterUid[sizeof(state.baselineChapterUid) - 1] = '\0';
+    }
+  }
+  const float clamped = std::max(0.0f, std::min(1.0f, fraction));
+  state.baselineMillionths = static_cast<uint32_t>(clamped * 1000000.0f + 0.5f);
+  state.localTocIndex = localTocIndex;
+  state.localChapterOffset = localOffset;
+  WeReadStore::saveSyncState(bookDir, state);
+}
+
 void Operation::persistInitialProgress() {
   const bool saved = initialProgressValid_ && initialProgressFraction_ > 0.0f
                          ? WeReadStore::saveInitialProgress(book_.bookId, initialProgressFraction_)
                          : WeReadStore::clearInitialProgress(book_.bookId);
+  if (saved && initialProgressValid_ && progressSyncResult_.remote.hasUpdateTime) {
+    saveSyncBaseline(bookDir_, progressSyncResult_.remote, 0, 0, initialProgressFraction_, 0);
+  }
   if (saved) return;
   LOG_ERR("WR", "Failed to update initial progress for %s", book_.bookId);
   WeReadStore::clearInitialProgress(book_.bookId);
@@ -3149,6 +3201,7 @@ Error Operation::decideProgress() {
   if (managedMode_ && Storage.exists((bookDir_ + "/managed-progress.part").c_str())) {
     const Error pending = sendProgressOnce(true);
     if (pending != Error::Ok) return pending;
+    if (progressSyncResult_.outcome != ProgressSyncOutcome::Pending) return Error::Ok;
   }
 
   const float remoteFraction = normalizedRemoteProgress();
@@ -3179,21 +3232,60 @@ Error Operation::decideProgress() {
           chapter_.chapterUid, static_cast<unsigned>(progressChapterOffset_),
           static_cast<unsigned long>(progressSyncInput_.localFraction * 1000000.0f + 0.5f));
   const bool samePosition = sameRemotePosition();
-  const ProgressAction action = progressAction(progressSyncMode_, samePosition);
-  LOG_INF("WR", "progress decision: mode=%u same=%u action=%u", static_cast<unsigned>(progressSyncMode_),
-          static_cast<unsigned>(samePosition), static_cast<unsigned>(action));
-  switch (action) {
-    case ProgressAction::AlreadySynced:
-      progressSyncResult_.outcome = ProgressSyncOutcome::AlreadySynced;
-      return Error::Ok;
-    case ProgressAction::SelectDirection:
-      progressSyncResult_.outcome = ProgressSyncOutcome::SelectionRequired;
-      return Error::Ok;
-    case ProgressAction::ApplyRemote:
-      progressSyncResult_.outcome = ProgressSyncOutcome::ApplyRemote;
-      return Error::Ok;
-    case ProgressAction::UploadLocal:
-      break;
+  if (progressSyncMode_ == ProgressSyncMode::AutoPull || progressSyncMode_ == ProgressSyncMode::AutoPush) {
+    WeReadStore::SyncState syncState;
+    const bool hasSyncState = WeReadStore::loadSyncState(bookDir_, syncState);
+    const bool hasSavedProgress = hasSyncState || progressSyncInput_.localFraction > 0.0f ||
+                                  progressSyncInput_.localTocIndex > 0 || progressSyncInput_.localOffset > 0;
+    const uint32_t remoteTime = progressSyncResult_.remote.hasUpdateTime ? progressSyncResult_.remote.updateTime : 0;
+    const WeReadStore::AutoSyncDecision decision =
+        progressSyncMode_ == ProgressSyncMode::AutoPull
+            ? WeReadStore::decideAutoPull(syncState, hasSavedProgress, remoteTime, samePosition)
+            : WeReadStore::decideAutoPush(syncState, remoteTime, samePosition);
+    LOG_INF("WR", "auto progress decision: mode=%u same=%u decision=%u base=%u remote=%u flags=%u",
+            static_cast<unsigned>(progressSyncMode_), static_cast<unsigned>(samePosition),
+            static_cast<unsigned>(decision), static_cast<unsigned>(syncState.baselineUpdateTime),
+            static_cast<unsigned>(remoteTime), static_cast<unsigned>(syncState.flags));
+    switch (decision) {
+      case WeReadStore::AutoSyncDecision::NoOp:
+        if (samePosition && progressSyncResult_.remote.hasUpdateTime) {
+          saveSyncBaseline(bookDir_, progressSyncResult_.remote, progressSyncInput_.localTocIndex,
+                           progressChapterOffset_, remoteFraction, 0);
+        }
+        progressSyncResult_.outcome = ProgressSyncOutcome::AlreadySynced;
+        return Error::Ok;
+      case WeReadStore::AutoSyncDecision::ApplyRemote:
+        progressSyncResult_.outcome = ProgressSyncOutcome::ApplyRemote;
+        return Error::Ok;
+      case WeReadStore::AutoSyncDecision::Conflict:
+        syncState.flags |= WeReadStore::kSyncFlagConflictPending;
+        WeReadStore::saveSyncState(bookDir_, syncState);
+        progressSyncResult_.outcome = ProgressSyncOutcome::SelectionRequired;
+        return Error::Ok;
+      case WeReadStore::AutoSyncDecision::UploadLocal:
+        break;
+    }
+  } else {
+    const ProgressAction action = progressAction(progressSyncMode_, samePosition);
+    LOG_INF("WR", "progress decision: mode=%u same=%u action=%u", static_cast<unsigned>(progressSyncMode_),
+            static_cast<unsigned>(samePosition), static_cast<unsigned>(action));
+    switch (action) {
+      case ProgressAction::AlreadySynced:
+        if (progressSyncResult_.remote.hasUpdateTime) {
+          saveSyncBaseline(bookDir_, progressSyncResult_.remote, progressSyncInput_.localTocIndex,
+                           progressChapterOffset_, remoteFraction, 0);
+        }
+        progressSyncResult_.outcome = ProgressSyncOutcome::AlreadySynced;
+        return Error::Ok;
+      case ProgressAction::SelectDirection:
+        progressSyncResult_.outcome = ProgressSyncOutcome::SelectionRequired;
+        return Error::Ok;
+      case ProgressAction::ApplyRemote:
+        progressSyncResult_.outcome = ProgressSyncOutcome::ApplyRemote;
+        return Error::Ok;
+      case ProgressAction::UploadLocal:
+        break;
+    }
   }
   if (!makeReaderReferer(book_.bookId, chapter_.chapterUid, referer_)) return Error::Unavailable;
   if (managedMode_) {
@@ -3224,14 +3316,22 @@ Error Operation::fetchProgressReaderOnce() {
 Error Operation::sendProgressOnce(const bool report) {
   if (managedMode_) {
     if (!report) return Error::Ok;
+    WeReadStore::SyncState syncState;
+    WeReadStore::loadSyncState(bookDir_, syncState);
+    const bool isAutoPush = progressSyncMode_ == ProgressSyncMode::AutoPush;
+    const uint32_t expectedUpdateTime =
+        isAutoPush && syncState.baselineUpdateTime > 0 ? syncState.baselineUpdateTime
+                                                       : progressSyncResult_.remote.updateTime;
     char command[384];
     const int n =
         snprintf(command, sizeof(command),
                  "{\"book_id\":\"%s\",\"chapter_uid\":\"%s\",\"chapter_idx\":%u,\"chapter_offset\":%u,\"progress\":%u,"
                  "\"expected_update_time\":%u}",
                  book_.bookId, chapter_.chapterUid, unsigned(chapter_.chapterIdx), unsigned(progressChapterOffset_),
-                 unsigned(progressSyncInput_.localFraction * 100.0f), unsigned(progressSyncResult_.remote.updateTime));
-    if (n <= 0 || size_t(n) >= sizeof(command) || !progressSyncResult_.remote.hasUpdateTime) return Error::Unavailable;
+                 unsigned(progressSyncInput_.localFraction * 100.0f), unsigned(expectedUpdateTime));
+    if (n <= 0 || size_t(n) >= sizeof(command) ||
+        (!progressSyncResult_.remote.hasUpdateTime && expectedUpdateTime == 0))
+      return Error::Unavailable;
     // One per-book outbox keeps the identical logical position across lost
     // receipts. It is never replaced by a newly fetched remote timestamp.
     const std::string pending = bookDir_ + "/managed-progress.part";
@@ -3251,17 +3351,37 @@ Error Operation::sendProgressOnce(const bool report) {
     }
     ManagedWeReadClient::Metadata metadata;
     if (!managed_.metadata("/api/v2/progress-jobs", reinterpret_cast<const uint8_t*>(command), strlen(command),
-                           ioBuffer_, sizeof(ioBuffer_), metadata))
+                           ioBuffer_, sizeof(ioBuffer_), metadata, &bookSession_, isAutoPush ? 6000 : 80000))
       return Error::Unavailable;
     if (strcmp(metadata.book, book_.bookId)) return Error::Unavailable;
     if (!strcmp(metadata.state, "conflict")) {
       // A conflict is durable evidence that no position write was admitted.
       // Clear only that refused outbox; a fresh explicit comparison can choose
       // a direction. Ambiguous/running jobs are never discarded here.
-      return Storage.remove(pending.c_str()) ? Error::Unavailable : Error::SdCard;
+      if (!Storage.remove(pending.c_str())) return Error::SdCard;
+      syncState.flags |= WeReadStore::kSyncFlagConflictPending;
+      WeReadStore::saveSyncState(bookDir_, syncState);
+      if (isAutoPush) {
+        progressSyncResult_.outcome = ProgressSyncOutcome::SelectionRequired;
+        return Error::Ok;
+      }
+      return Error::Unavailable;
+    }
+    if (isAutoPush && metadata.accepted &&
+        (!strcmp(metadata.state, "queued") || !strcmp(metadata.state, "running"))) {
+      // Keep managed-progress.part intact for idempotent verification later;
+      // do not stall sleep waiting for upstream confirmation.
+      syncState.flags = static_cast<uint8_t>((syncState.flags & ~WeReadStore::kSyncFlagLocalDirty) |
+                                             WeReadStore::kSyncFlagBaselinePendingVerify);
+      WeReadStore::saveSyncState(bookDir_, syncState);
+      progressSyncResult_.outcome = ProgressSyncOutcome::LocalUploaded;
+      return Error::Ok;
     }
     if (strcmp(metadata.state, "verified")) return Error::Unavailable;
-    return Storage.remove(pending.c_str()) ? Error::Ok : Error::SdCard;
+    if (!Storage.remove(pending.c_str())) return Error::SdCard;
+    saveSyncBaseline(bookDir_, progressSyncResult_.remote, progressSyncInput_.localTocIndex, progressChapterOffset_,
+                     progressSyncInput_.localFraction, 0);
+    return Error::Ok;
   }
   size_t bodySize = 0;
   if (!makeProgressBody(book_.bookId, chapter_, progressChapterOffset_, progressSyncInput_.localFraction, psvts_,
@@ -3429,10 +3549,14 @@ bool Operation::persistCoverOverride() {
 
 Operation::Event Operation::finishWholeBook(const std::string& source) {
   bookSession_.reset();
-  if (!wholeChapterRange(firstChapterIndex_, lastChapterIndex_, chapterCount_)) {
+  const bool wholeRange = wholeChapterRange(firstChapterIndex_, lastChapterIndex_, chapterCount_);
+  if (!wholeRange && options_.chapterScope != DownloadOptions::ChapterScope::OnlineWindow) {
     return fail(Error::WholeBookOnly);
   }
   if (!WeReadStore::looksLikeZip(source)) return fail(Error::Integrity);
+  if (Storage.exists(outputPath_.c_str()) && !clearBookDerivedCache(outputPath_)) {
+    return fail(Error::SdCard);
+  }
   WeReadStore::BookOptions previousOptions;
   const bool hadPreviousOptions = WeReadStore::loadBookOptions(bookDir_, previousOptions);
   const std::string optionsPath = WeReadStore::optionsPath(bookDir_);
@@ -4187,7 +4311,11 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       const Error error = fetchTocOnce();
       if (error != Error::Ok) return handleRequestError(error, Phase::FetchToc);
       requestSucceeded();
-      phase_ = (kind_ == Kind::ProgressSync || (kind_ == Kind::Download && strncmp(book_.bookId, "MP_WXS_", 7) != 0))
+      const bool skipSlideProgress = options_.chapterScope == DownloadOptions::ChapterScope::OnlineWindow &&
+                                     options_.hasAnchorChapter &&
+                                     options_.onlineAlign != WeReadStore::OnlineWindowAlign::Forward;
+      phase_ = (kind_ == Kind::ProgressSync ||
+                (kind_ == Kind::Download && !skipSlideProgress && strncmp(book_.bookId, "MP_WXS_", 7) != 0))
                    ? Phase::FetchProgress
                    : Phase::OpenToc;
       return Event::None;
@@ -4259,6 +4387,12 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       const Error error = sendProgressOnce(true);
       if (error != Error::Ok) return handleRequestError(error, Phase::SendProgressReport);
       requestSucceeded();
+      if (progressSyncResult_.outcome != ProgressSyncOutcome::Pending) {
+        bookSession_.reset();
+        phase_ = Phase::Complete;
+        logJobComplete();
+        return Event::Complete;
+      }
       progressVerifyAttempts_ = 0;
       nextActionAt_ = millis() + kNetworkRetryBaseMs;
       phase_ = Phase::VerifyProgress;
@@ -4285,10 +4419,17 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
         case ProgressSyncOutcome::LocalUploaded:
         case ProgressSyncOutcome::AlreadySynced:
           progressSyncResult_.outcome = outcome;
+          saveSyncBaseline(bookDir_, remote, progressSyncInput_.localTocIndex, progressChapterOffset_,
+                           progressSyncResult_.remote.percent / 100.0f, 0);
           break;
-        case ProgressSyncOutcome::SelectionRequired:
+        case ProgressSyncOutcome::SelectionRequired: {
           progressSyncResult_.outcome = outcome;
+          WeReadStore::SyncState syncState;
+          WeReadStore::loadSyncState(bookDir_, syncState);
+          syncState.flags |= WeReadStore::kSyncFlagConflictPending;
+          WeReadStore::saveSyncState(bookDir_, syncState);
           break;
+        }
         case ProgressSyncOutcome::ApplyRemote:
           return fail(Error::Protocol);
         case ProgressSyncOutcome::Pending:
@@ -4327,6 +4468,60 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
           bookSession_.reset();
           phase_ = Phase::AwaitChapterRange;
           return Event::ChapterRangeReady;
+        case DownloadOptions::ChapterScope::OnlineWindow: {
+          uint32_t anchor = 0;
+          if (options_.hasAnchorChapter) {
+            anchor = std::min(options_.anchorChapter, chapterCount_ - 1);
+          } else if (initialProgressValid_) {
+            bool resolved = false;
+            const auto& remote = progressSyncResult_.remote;
+            if (remote.hasChapterOffset && remote.chapterUid[0]) {
+              float chFrac = 0.0f;
+              float bookFrac = 0.0f;
+              resolved = WeReadStore::mapChapterToPosition(tocPath_, remote.chapterUid, remote.chapterOffset, anchor,
+                                                           chFrac, bookFrac);
+              if (!resolved) {
+                WeReadStore::TocRecord tocRec;
+                for (uint32_t i = 0; i < chapterCount_; ++i) {
+                  if (WeReadStore::readTocRecord(indexFile_, i, tocRec) &&
+                      strcmp(tocRec.chapterUid, remote.chapterUid) == 0) {
+                    anchor = i;
+                    resolved = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (!resolved && initialProgressFraction_ > 0.0f) {
+              WeReadStore::TocRecord targetRec;
+              uint32_t targetOff = 0;
+              if (WeReadStore::mapFractionToChapter(tocPath_, initialProgressFraction_, targetRec, targetOff)) {
+                WeReadStore::TocRecord tocRec;
+                for (uint32_t i = 0; i < chapterCount_; ++i) {
+                  if (WeReadStore::readTocRecord(indexFile_, i, tocRec) &&
+                      strcmp(tocRec.chapterUid, targetRec.chapterUid) == 0) {
+                    anchor = i;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          options_.anchorChapter = anchor;
+          if (!WeReadStore::computeOnlineWindow(anchor, chapterCount_, options_.onlineAlign, firstChapterIndex_,
+                                                lastChapterIndex_)) {
+            return fail(Error::Protocol);
+          }
+          chapterIndex_ = firstChapterIndex_;
+          progressCompleted_ = 0;
+          progressTotal_ = chapterRangeCount(firstChapterIndex_, lastChapterIndex_, chapterCount_);
+          LOG_INF("WR", "online window: anchor=%u range=[%u..%u]/%u align=%u", static_cast<unsigned>(anchor),
+                  static_cast<unsigned>(firstChapterIndex_), static_cast<unsigned>(lastChapterIndex_),
+                  static_cast<unsigned>(chapterCount_), static_cast<unsigned>(options_.onlineAlign));
+          startDownloadMetrics();
+          phase_ = Phase::LoadChapter;
+          return Event::None;
+        }
       }
 
     case Phase::LoadChapter: {
@@ -4342,7 +4537,9 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       chapterResponseAttempts_ = 0;
       HalFile imageIndex;
       uint32_t imageCount = 0;
-      if (reuseChapterFile(Storage.exists(outputPath_.c_str()),
+      const bool refreshingBook =
+          options_.chapterScope != DownloadOptions::ChapterScope::OnlineWindow && Storage.exists(outputPath_.c_str());
+      if (reuseChapterFile(refreshingBook,
                            Storage.exists(WeReadStore::chapterPath(bookDir_, chapterIndex_).c_str())) &&
           Storage.exists(WeReadStore::notesPath(bookDir_, chapterIndex_).c_str()) &&
           WeReadStore::openImageIndex(WeReadStore::imageIndexPath(bookDir_, chapterIndex_), imageIndex, imageCount)) {
@@ -4541,10 +4738,22 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
       if (!persistAccount()) return fail(Error::SdCard);
       WeReadStore::BookOptions previousOptions;
       const bool hadPreviousOptions = WeReadStore::loadBookOptions(bookDir_, previousOptions);
+      const bool wholeRange = wholeChapterRange(firstChapterIndex_, lastChapterIndex_, chapterCount_);
+      const bool onlineScope = options_.chapterScope == DownloadOptions::ChapterScope::OnlineWindow;
+      const bool isOnlineWindow = onlineScope && !wholeRange;
       WeReadStore::BookOptions savedOptions;
       savedOptions.imagePolicy = options_.imagePolicy;
-      if (wholeChapterRange(firstChapterIndex_, lastChapterIndex_, chapterCount_) &&
-          !clearBookDerivedCache(outputPath_)) {
+      if (wholeRange) {
+        savedOptions.cacheMode = WeReadStore::BookCacheMode::FullBook;
+      } else if (onlineScope) {
+        savedOptions.cacheMode = WeReadStore::BookCacheMode::OnlineWindow;
+      } else {
+        savedOptions.cacheMode = WeReadStore::BookCacheMode::ManualRange;
+      }
+      savedOptions.firstChapter = firstChapterIndex_;
+      savedOptions.lastChapter = lastChapterIndex_;
+      savedOptions.totalChapters = chapterCount_;
+      if ((wholeRange || onlineScope) && !clearBookDerivedCache(outputPath_)) {
         return fail(Error::SdCard);
       }
       if (!WeReadStore::saveBookOptions(bookDir_, savedOptions)) return fail(Error::SdCard);
@@ -4557,16 +4766,90 @@ Operation::Event Operation::step(const WeReadStore::WorkCallback callback, void*
         }
         return fail(Error::SdCard);
       }
-      if (!wholeChapterRange(firstChapterIndex_, lastChapterIndex_, chapterCount_) && !clearBookCache(outputPath_)) {
+      if (!wholeRange && !onlineScope && !clearBookCache(outputPath_)) {
         return fail(Error::SdCard);
+      }
+      if (onlineScope || (hadPreviousOptions && previousOptions.cacheMode == WeReadStore::BookCacheMode::OnlineWindow)) {
+        // Spine indices shift whenever an online window slides or promotes to full book.
+        // Clear stale reader progress.bin while keeping cover/thumb/clippings/bookmarks intact.
+        const std::string cache = Epub(outputPath_, "/.crosspoint").getCachePath();
+        static constexpr const char* kProgressFiles[] = {"/progress.bin", "/progress.bin.tmp", "/progress.bin.bak"};
+        for (const char* name : kProgressFiles) {
+          const std::string progressFile = cache + name;
+          if (Storage.exists(progressFile.c_str())) Storage.remove(progressFile.c_str());
+        }
       }
       HalFile packaged;
       const uint64_t packageBytes = Storage.openFileForRead("WR", outputPath_, packaged) ? packaged.fileSize64() : 0;
-      LOG_INF("WR", "package complete: ms=%lu bytes=%llu images=%s", millis() - packageStartedAt,
+      LOG_INF("WR", "package complete: ms=%lu bytes=%llu images=%s mode=%u", millis() - packageStartedAt,
               static_cast<unsigned long long>(packageBytes),
-              options_.imagePolicy == WeReadStore::ImagePolicy::Embed ? "embed" : "exclude");
+              options_.imagePolicy == WeReadStore::ImagePolicy::Embed ? "embed" : "exclude",
+              static_cast<unsigned>(savedOptions.cacheMode));
       cleanupTransient(bookDir_, "");
-      persistInitialProgress();
+      if (isOnlineWindow) {
+        WeReadStore::clearInitialProgress(book_.bookId);
+        WeReadStore::SyncState state;
+        WeReadStore::loadSyncState(bookDir_, state);
+        bool remoteMatchesAnchor = false;
+        if (initialProgressValid_ && progressSyncResult_.remote.hasChapterOffset &&
+            progressSyncResult_.remote.chapterUid[0]) {
+          uint32_t remoteToc = 0;
+          float chFrac = 0.0f;
+          float bookFrac = 0.0f;
+          if (WeReadStore::mapChapterToPosition(tocPath_, progressSyncResult_.remote.chapterUid,
+                                                progressSyncResult_.remote.chapterOffset, remoteToc, chFrac,
+                                                bookFrac) &&
+              remoteToc == options_.anchorChapter) {
+            remoteMatchesAnchor = true;
+          }
+        }
+        const bool cloudLanding = !options_.hasAnchorChapter ||
+                                  (options_.onlineAlign == WeReadStore::OnlineWindowAlign::Forward &&
+                                   remoteMatchesAnchor);
+        if (cloudLanding) {
+          state.localTocIndex = options_.anchorChapter;
+          state.localChapterOffset = remoteMatchesAnchor ? progressSyncResult_.remote.chapterOffset : 0;
+          state.flags = static_cast<uint8_t>(state.flags & ~WeReadStore::kSyncFlagPendingWindowEnd);
+          if (initialProgressValid_ && progressSyncResult_.remote.hasUpdateTime) {
+            saveSyncBaseline(bookDir_, progressSyncResult_.remote, state.localTocIndex, state.localChapterOffset,
+                             initialProgressFraction_, 0);
+          } else {
+            WeReadStore::saveSyncState(bookDir_, state);
+          }
+        } else {
+          state.localTocIndex = options_.anchorChapter;
+          state.localChapterOffset = 0;
+          if (options_.onlineAlign == WeReadStore::OnlineWindowAlign::BackwardOverlapNext) {
+            state.flags |= WeReadStore::kSyncFlagPendingWindowEnd;
+          } else {
+            state.flags = static_cast<uint8_t>(state.flags & ~WeReadStore::kSyncFlagPendingWindowEnd);
+          }
+          WeReadStore::saveSyncState(bookDir_, state);
+        }
+      } else {
+        bool preservedLocalFromWindow = false;
+        if (hadPreviousOptions && previousOptions.cacheMode == WeReadStore::BookCacheMode::OnlineWindow) {
+          WeReadStore::SyncState prevSync;
+          if (WeReadStore::loadSyncState(bookDir_, prevSync) && (prevSync.localDirty() || !initialProgressValid_)) {
+            uint64_t wordsBefore = 0;
+            uint32_t chWords = 0;
+            uint64_t totalWords = 0;
+            if (WeReadStore::computeBookWordRange(tocPath_, prevSync.localTocIndex, wordsBefore, chWords, totalWords) &&
+                totalWords > 0) {
+              const float localFrac =
+                  std::clamp(static_cast<float>(static_cast<double>(wordsBefore) / static_cast<double>(totalWords)),
+                             0.0f, 1.0f);
+              if (localFrac > 0.0f) {
+                WeReadStore::saveInitialProgress(book_.bookId, localFrac);
+              } else {
+                WeReadStore::clearInitialProgress(book_.bookId);
+              }
+              preservedLocalFromWindow = true;
+            }
+          }
+        }
+        if (!preservedLocalFromWindow) persistInitialProgress();
+      }
       phase_ = Phase::Complete;
       logDownloadMetrics("complete");
       logJobComplete();

@@ -9,7 +9,9 @@ using namespace WeReadTime;
 std::string reply, lastBody, lastMethod;
 int responseCode = 200;
 bool transportFailure = false;
+unsigned sessionRequestCalls = 0;
 namespace WeReadHttpClient {
+Session::~Session() = default;
 Result requestVerified(const char* url, const RequestOptions& o, const DataCallback& data, const HeaderCallback&,
                        int& status) {
   assert(std::string(url).starts_with("https://wesync.ar0c.com/api/v1/"));
@@ -37,6 +39,11 @@ Result requestVerified(const char* url, const RequestOptions& o, const DataCallb
     if (!data(reinterpret_cast<const uint8_t*>(reply.data() + i), n)) return Result::Aborted;
   }
   return Result::Ok;
+}
+Result request(Session&, const char* url, const RequestOptions& o, const DataCallback& data, const HeaderCallback& h,
+               int& status) {
+  ++sessionRequestCalls;
+  return requestVerified(url, o, data, h, status);
 }
 }  // namespace WeReadHttpClient
 int main() {

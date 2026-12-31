@@ -21,9 +21,17 @@ constexpr uint32_t kImageWorkMagic = 0x31504957;        // WIP1
 constexpr uint32_t kBookOptionsMagic = 0x314F5257;      // WRO1
 constexpr uint32_t kBookDetailMagic = 0x31444257;       // WBD1
 constexpr uint32_t kInitialProgressMagic = 0x31505257;  // WRP1
+constexpr uint32_t kSyncStateMagic = 0x59535257;        // WRSY
 constexpr uint16_t kIndexVersion = 1;
-constexpr uint16_t kBookOptionsVersion = 1;
+constexpr uint16_t kBookOptionsVersionV1 = 1;
+constexpr uint16_t kBookOptionsVersion = 2;
 constexpr uint16_t kBookDetailVersion = 1;
+constexpr uint16_t kSyncStateVersion = 1;
+constexpr uint8_t kSyncFlagLocalDirty = 1U << 0;
+constexpr uint8_t kSyncFlagConflictPending = 1U << 1;
+constexpr uint8_t kSyncFlagBaselinePendingVerify = 1U << 2;
+constexpr uint8_t kSyncFlagPendingWindowEnd = 1U << 3;
+constexpr uint32_t kOnlineWindowChapters = 5;
 constexpr uint16_t kBookDetailHeaderSize = 1024;
 constexpr uint32_t kMaxBookIntroBytes = 64 * 1024;
 constexpr uint16_t kBookDetailIntroTruncated = 1U << 0;
@@ -37,19 +45,66 @@ enum class ImagePolicy : uint8_t {
   Exclude,
 };
 
+enum class BookCacheMode : uint8_t {
+  FullBook = 0,
+  ManualRange = 1,
+  OnlineWindow = 2,
+};
+
+enum class OnlineWindowAlign : uint8_t {
+  Forward = 0,
+  OverlapPrevious = 1,
+  BackwardOverlapNext = 2,
+};
+
 struct BookOptions {
   uint32_t magic = kBookOptionsMagic;
   uint16_t version = kBookOptionsVersion;
   ImagePolicy imagePolicy = ImagePolicy::Embed;
-  uint8_t reserved = 0;
+  BookCacheMode cacheMode = BookCacheMode::FullBook;
+  uint32_t firstChapter = 0;
+  uint32_t lastChapter = 0;
+  uint32_t totalChapters = 0;
+  uint32_t reserved = 0;
 };
-static_assert(sizeof(BookOptions) == 8);
+static_assert(sizeof(BookOptions) == 24);
 
 struct InitialProgress {
   uint32_t magic = kInitialProgressMagic;
   uint32_t millionths = 0;
 };
 static_assert(sizeof(InitialProgress) == 8);
+
+struct SyncState {
+  uint32_t magic = kSyncStateMagic;
+  uint16_t version = kSyncStateVersion;
+  uint8_t flags = 0;
+  uint8_t reserved = 0;
+  uint32_t baselineUpdateTime = 0;
+  uint32_t baselineChapterOffset = 0;
+  uint32_t baselineMillionths = 0;
+  char baselineChapterUid[64] = {};
+  uint32_t localChapterOffset = 0;
+  uint32_t localTocIndex = 0;
+  uint32_t crc32 = 0;
+
+  bool localDirty() const { return (flags & kSyncFlagLocalDirty) != 0; }
+  bool conflictPending() const { return (flags & kSyncFlagConflictPending) != 0; }
+  bool baselinePendingVerify() const { return (flags & kSyncFlagBaselinePendingVerify) != 0; }
+  bool pendingWindowEnd() const { return (flags & kSyncFlagPendingWindowEnd) != 0; }
+};
+static_assert(sizeof(SyncState) == 96);
+
+enum class AutoSyncDecision : uint8_t {
+  NoOp,
+  ApplyRemote,
+  UploadLocal,
+  Conflict,
+};
+
+AutoSyncDecision decideAutoPull(const SyncState& state, bool hasSavedProgress, uint32_t remoteUpdateTime,
+                                bool samePosition);
+AutoSyncDecision decideAutoPush(const SyncState& state, uint32_t remoteUpdateTime, bool samePosition);
 
 struct Session {
   char vid[64] = {};
@@ -202,12 +257,18 @@ std::string imageIndexPath(const std::string& bookDir, uint32_t chapterIndex);
 std::string notesPath(const std::string& bookDir, uint32_t chapterIndex);
 std::string imageWorkPath(const std::string& bookDir);
 std::string optionsPath(const std::string& bookDir);
+std::string syncStatePath(const std::string& bookDir);
 std::string initialProgressPath(const char* bookId);
 std::string detailPath(const std::string& bookDir);
 std::string coverPath(const std::string& bookDir);
 std::string finalBookPath(const ShelfRecord& book);
 std::string finalBookPath(const BookRecord& book);
 bool findBookIdForPath(const std::string& path, char* bookId, size_t bookIdSize);
+bool findShelfBookById(const char* bookId, ShelfRecord& record);
+bool computeOnlineWindow(uint32_t anchorChapter, uint32_t totalChapters, OnlineWindowAlign align,
+                         uint32_t& firstChapter, uint32_t& lastChapter);
+bool computeBookWordRange(const std::string& tocPath, uint32_t tocIndex, uint64_t& wordsBefore, uint32_t& chapterWords,
+                          uint64_t& totalWords);
 bool parseGeneratedChapterHref(const std::string& href, uint32_t& tocIndex);
 bool mapFractionToChapter(const std::string& path, float fraction, TocRecord& chapter, uint32_t& chapterOffset);
 bool mapVisibleOffsetToChapter(const std::string& path, uint32_t tocIndex, uint32_t visibleTextOffset,
@@ -220,6 +281,8 @@ bool mapChapterToPosition(const std::string& path, const char* chapterUid, uint3
 
 bool loadBookOptions(const std::string& bookDir, BookOptions& options);
 bool saveBookOptions(const std::string& bookDir, const BookOptions& options);
+bool loadSyncState(const std::string& bookDir, SyncState& state);
+bool saveSyncState(const std::string& bookDir, SyncState state);
 bool loadInitialProgress(const char* bookId, float& fraction);
 bool saveInitialProgress(const char* bookId, float fraction);
 bool clearInitialProgress(const char* bookId);

@@ -22,6 +22,8 @@ class ServiceClient {
   enum class Result { Accepted, Confirmed, Review, Failed, Full };
   static bool configured() { return Storage.exists("/WeReadSync/service.conf"); }
   bool connect(const char*) { return fakeService::authenticated; }
+  void setSession(void*) {}
+  void setTimeoutMs(int) {}
   bool supportsBatch() const { return fakeService::batchSupported; }
   const char* device() const { return "abcdef012345678901234567"; }
   Result exchange(const Identity&, ServiceJournal& j) {

@@ -33,15 +33,18 @@ constexpr int HTTP_METHOD_POST=1, HTTP_METHOD_GET=0, HTTP_RX_BUF=1024, HTTP_TX_B
 #define LOG_ERR(...) ((void)0)
 struct SimEspHttpClient {} instance;
 int failing=0, cleaned=0, initialized=0, opened=0, writes=0, reads=0;
-bool online=true;
+bool online=true, lastKeepAlive=true, lastDisableRedirect=false;
+void* lastCrtBundle=nullptr;
 struct esp_http_client_config_t {
  const char* url; int buffer_size, buffer_size_tx, timeout_ms;
- void* crt_bundle_attach; int method; bool keep_alive_enable;
+ void* crt_bundle_attach; int method; bool keep_alive_enable; bool disable_auto_redirect;
  void* event_handler; void* user_data;
 };
-void* esp_crt_bundle_attach=nullptr;
+int crtBundleSentinel=1;
+void* esp_crt_bundle_attach=&crtBundleSentinel;
 void* onRequestEvent=nullptr;
 struct RequestEventContext { const WeReadHttpClient::HeaderCallback* header; };
+bool containsNewline(const char* value) { return value && (std::strchr(value, '\r') || std::strchr(value, '\n')); }
 bool copyHttpsUrlParts(const char* url, char* host, size_t, const char*& path) {
  if(!url) return false;
  std::strcpy(host,"fixture"); path="/"; return true;
@@ -52,12 +55,17 @@ int esp_http_client_get_errno(esp_http_client_handle_t c) { assert(c); return 11
 int esp_http_client_get_and_clear_last_tls_error(esp_http_client_handle_t c,int* error,int* flags) {
  assert(c); *error=-0x1234; *flags=failing==11 ? 7 : 0; return -1;
 }
+int esp_http_client_delete_all_headers(esp_http_client_handle_t) { return 0; }
 int esp_http_client_set_url(esp_http_client_handle_t,const char*) { return 0; }
 int esp_http_client_set_method(esp_http_client_handle_t,int) { return 0; }
 int esp_http_client_set_timeout_ms(esp_http_client_handle_t,int) { return 0; }
 int esp_http_client_set_user_data(esp_http_client_handle_t,void*) { return 0; }
-esp_http_client_handle_t esp_http_client_init(esp_http_client_config_t*) {
- ++initialized; return failing==3 ? nullptr : &instance;
+esp_http_client_handle_t esp_http_client_init(esp_http_client_config_t* cfg) {
+ ++initialized;
+ lastKeepAlive=cfg->keep_alive_enable;
+ lastDisableRedirect=cfg->disable_auto_redirect;
+ lastCrtBundle=cfg->crt_bundle_attach;
+ return failing==3 ? nullptr : &instance;
 }
 int esp_http_client_set_header(esp_http_client_handle_t,const char*,const char*) { return failing==4 ? -1 : 0; }
 int esp_http_client_open(esp_http_client_handle_t,int) { ++opened; return failing==5 || failing==11 ? -88 : 0; }
@@ -91,6 +99,7 @@ int main() {
    }
    assert(opened<=1 && writes<=1); // Absolutely no SDK or HTTP write retry.
    assert(cleaned==(initialized && failure!=3 ? 1 : 0));
+   if(initialized) assert(!lastKeepAlive && lastDisableRedirect && lastCrtBundle==esp_crt_bundle_attach);
    if(failure==11) assert(d.verify==7 && d.tls==-0x1234 && !d.transientReadFailure());
    if(failure==5) assert(d.error==-88 && d.socket==111 && d.transientReadFailure());
    if(failure==7) assert(d.error==-77 && d.transientReadFailure());

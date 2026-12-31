@@ -108,7 +108,7 @@ AP／SD 卡／BLE 状态／日志级别／串口连接状态：
 
 本功能为 CrossMux 提供的非官方第三方功能，与腾讯、微信及微信读书无关。服务可能随官方接口变更而失效。请遵守微信读书用户协议及相关法律法规，并自行承担账号、数据及内容使用风险。
 
-真机直连 Web 登录与内容传输虽使用 TLS 加密，但当前不校验服务器 CA 与主机身份，请仅在可信网络中使用。托管服务请求使用校验证书与主机身份的 HTTPS；原生模拟器使用主机信任库。请妥善保管保存登录会话和设备令牌的 SD 卡，不分享 `session.bin` 或 `service.conf`。更多实现细节见[统一固件中文支持说明](../../../../docs/engineering/chinese-build.md#weread-transport)与[托管服务说明](../../../../docs/engineering/weread-service-handoff.md)。
+真机直连 Web 登录、内容传输与托管服务请求均已统一使用内置根证书库校验服务器 CA 与主机身份的 HTTPS（证书校验失败时不降级为不校验证书）；原生模拟器使用主机信任库。请妥善保管保存登录会话和设备令牌的 SD 卡，不分享 `session.bin` 或 `service.conf`。更多实现细节见[统一固件中文支持说明](../../../../docs/engineering/chinese-build.md#weread-transport)与[托管服务说明](../../../../docs/engineering/weread-service-handoff.md)。
 
 本项目遵循仓库根目录的 [MIT License](../../../../LICENSE)。上述免责声明不构成额外的许可证限制。
 

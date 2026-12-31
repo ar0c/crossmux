@@ -25,6 +25,7 @@
 #include <VectorFontSupport.h>
 #include <WiFi.h>
 #ifdef ENABLE_CHINESE_VERSION
+#include "activities/apps/weread/webapi/WeReadAutoSync.h"
 #include "activities/apps/weread/webapi/WeReadTimeSync.h"
 #endif
 #include <XteinkDetect.h>
@@ -608,18 +609,24 @@ void enterDeepSleep(bool fromTimeout = false) {
   // floor now so a later cold boot resumes from it.
   trustedtime::note();
 
-  // Stop Bluetooth before plugin delivery can start WiFi; a timeout defers delivery.
-  deepSleepInProgress = true;
-  const bool bluetoothStopped = bleturner::beforeSleep(2000);
-  if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
-  deliverSleepPluginEvents(bluetoothStopped);
-
-  RECENT_BOOKS.retryPendingSave(true);
-
   const bool isQuickResumeSleep =
       SETTINGS.sleepScreen == CrossPointSettings::SLEEP_SCREEN_MODE::QUICK_RESUME ||
       (fromTimeout &&
        SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT);
+
+  // Stop Bluetooth before plugin/WeRead sleep sync can start WiFi; a timeout defers delivery.
+  deepSleepInProgress = true;
+  const bool bluetoothStopped = bleturner::beforeSleep(2000);
+  if (!bluetoothStopped) LOG_ERR("SLP", "Bluetooth did not stop; deferring sleep-event delivery");
+  // Flush reader progress, sync-state.bin, and READING_STATS before sleep sync.
+  activityManager.prepareForSleep();
+#ifdef ENABLE_CHINESE_VERSION
+  WeReadAutoSync::runSleepAutoSync(renderer, powerManager.getBatteryPercentage(), bluetoothStopped, !isQuickResumeSleep);
+#endif
+  deliverSleepPluginEvents(bluetoothStopped);
+
+  RECENT_BOOKS.retryPendingSave(true);
+
   // Every sleep mode leaves a complete retained frame on the e-ink panel. Keep
   // it visible until the first useful reader or home paint replaces it.
   APP_STATE.showBootScreen = false;

@@ -504,7 +504,12 @@ void WeReadActivity::onEnter() {
   detailOptionsKnown_ = false;
   detailIntroTruncated_ = false;
   introPagesTruncated_ = false;
-  downloadChapterScope_ = WeReadClient::DownloadOptions::ChapterScope::WholeBook;
+  if (!launchOnlineWindowOnEnter_) {
+    downloadChapterScope_ = WeReadClient::DownloadOptions::ChapterScope::WholeBook;
+    downloadOnlineAlign_ = WeReadStore::OnlineWindowAlign::Forward;
+    downloadHasAnchor_ = false;
+    downloadAnchorChapter_ = 0;
+  }
   optionPopupClosing_ = false;
   wifiSessionActive_ = false;
   wifiReleasePending_ = false;
@@ -516,6 +521,14 @@ void WeReadActivity::onEnter() {
   if (!WeReadStore::hasAcceptedDisclaimer()) {
     state_.store(State::Disclaimer);
     requestUpdate();
+    return;
+  }
+  if (launchOnlineWindowOnEnter_) {
+    WeReadStore::BookOptions options;
+    if (WeReadStore::loadBookOptions(WeReadStore::bookDirectory(pendingBook_.bookId), options)) {
+      detailImagePolicy_ = options.imagePolicy;
+    }
+    startBookDownload();
     return;
   }
   enterApp();
@@ -745,6 +758,9 @@ void WeReadActivity::startJob(const Job job, const WeReadStore::ShelfRecord* boo
   if (job == Job::Download && book) {
     options.imagePolicy = detailImagePolicy_;
     options.chapterScope = downloadChapterScope_;
+    options.onlineAlign = downloadOnlineAlign_;
+    options.hasAnchorChapter = downloadHasAnchor_;
+    options.anchorChapter = downloadAnchorChapter_;
   }
   if (!operation_.begin(kind, book, options, syncShelfCoverScope_)) {
     error_ = operation_.error();
@@ -1011,6 +1027,14 @@ void WeReadActivity::advanceJob() {
       }
       return;
     case WeReadClient::Operation::Event::Cancelled:
+      if (launchOnlineWindowOnEnter_) {
+        const std::string existingPath = WeReadStore::finalBookPath(pendingBook_);
+        if (Storage.exists(existingPath.c_str())) {
+          state_.store(State::OpenBook);
+          openBook(existingPath.c_str());
+          return;
+        }
+      }
       refreshShelf();
       shelfCoverStopped_ = false;
       state_.store(State::Home);
@@ -1059,9 +1083,7 @@ void WeReadActivity::loadSelectedDetail(const bool preserveUi) {
   detailSavedImagePolicy_ = options.imagePolicy;
   detailImagePolicy_ = preserveUi ? previousImagePolicy : detailSavedImagePolicy_;
   if (detail_.introLength > 0) buildIntroductionPages();
-  const bool cached = Storage.exists(WeReadStore::finalBookPath(pendingBook_).c_str());
-  detailSelected_ =
-      preserveUi ? previousSelection : static_cast<int>(cached ? DetailAction::Read : DetailAction::Cache);
+  detailSelected_ = preserveUi ? previousSelection : static_cast<int>(DetailAction::Read);
 }
 
 void WeReadActivity::openSelectedDetail(const WeReadStore::ShelfRecord& book) {
@@ -1107,7 +1129,6 @@ bool WeReadActivity::detailActionEnabled(const DetailAction action) const {
     case DetailAction::Introduction:
       return detailIntroTruncated_;
     case DetailAction::Read:
-      return Storage.exists(WeReadStore::finalBookPath(pendingBook_).c_str());
     case DetailAction::Cache:
     case DetailAction::Browse:
     case DetailAction::Images:
@@ -1140,6 +1161,11 @@ void WeReadActivity::activateDetailSelection() {
         openBook(finalPath.c_str());
         return;
       }
+      downloadChapterScope_ = WeReadClient::DownloadOptions::ChapterScope::OnlineWindow;
+      downloadOnlineAlign_ = WeReadStore::OnlineWindowAlign::Forward;
+      downloadHasAnchor_ = false;
+      downloadAnchorChapter_ = 0;
+      startBookDownload();
       return;
     }
     case DetailAction::Cache:
@@ -1178,7 +1204,12 @@ void WeReadActivity::showCacheScopePopup() {
                         case WeReadClient::DownloadOptions::ChapterScope::WholeBook:
                         case WeReadClient::DownloadOptions::ChapterScope::SelectRange:
                           downloadChapterScope_ = scope;
+                          downloadOnlineAlign_ = WeReadStore::OnlineWindowAlign::Forward;
+                          downloadHasAnchor_ = false;
+                          downloadAnchorChapter_ = 0;
                           startBookDownload();
+                          return;
+                        case WeReadClient::DownloadOptions::ChapterScope::OnlineWindow:
                           return;
                       }
                     });
@@ -1891,6 +1922,14 @@ void WeReadActivity::handleErrorInput() {
     }
   } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     operation_.reset();
+    if (launchOnlineWindowOnEnter_) {
+      const std::string existingPath = WeReadStore::finalBookPath(pendingBook_);
+      if (Storage.exists(existingPath.c_str())) {
+        state_.store(State::OpenBook);
+        openBook(existingPath.c_str());
+        return;
+      }
+    }
     if (retryJob_ != Job::Sync) {
       mainTab_.store(MainTab::Shelf);
       mainFocus_.store(MainFocus::Content);
@@ -2335,14 +2374,13 @@ void WeReadActivity::drawBookDetail(const Rect& content, const bool coverLoading
         return std::string();
       },
       nullptr, nullptr,
-      [this, cached](const int index) {
+      [this](const int index) {
         switch (static_cast<DetailAction>(index + 1)) {
           case DetailAction::Introduction:
           case DetailAction::Browse:
           case DetailAction::Cache:
-            return std::string();
           case DetailAction::Read:
-            return cached ? std::string() : std::string(tr(STR_WEREAD_FUTURE_SUPPORT));
+            return std::string();
           case DetailAction::Images:
             return std::string(I18N.get(detailImagePolicy_ == WeReadStore::ImagePolicy::Embed
                                             ? StrId::STR_WEREAD_OPTION_ON
@@ -2350,8 +2388,7 @@ void WeReadActivity::drawBookDetail(const Rect& content, const bool coverLoading
         }
         return std::string();
       },
-      false,
-      [cached](const int index) { return static_cast<DetailAction>(index + 1) == DetailAction::Read && !cached; });
+      false);
 }
 
 void WeReadActivity::drawIntroduction(const Rect& content) {

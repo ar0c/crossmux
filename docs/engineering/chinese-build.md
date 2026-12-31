@@ -138,13 +138,19 @@ selection points. The public build uses the UI in `webapi/` with
 
 WeRead owns its transport in `lib/WeReadWebApi/src/WeReadHttpClient.*`;
 the public `HttpDownloader` has no WeRead-specific session, Cookie, or protocol
-logic. On device, the client uses wolfSSL through `freeink::SecureClient`, a
-caller-owned 4 KB work buffer, and one best-effort persistent connection.
-Chapter images are streamed to SD and scheduled in batches by HTTPS host, so
-requests for the same host reuse that single connection. Redirects may change
-the active host, but only `weread.qq.com` and its subdomains receive the WeRead
-Cookie. The connection closes before EPUB packaging, and also closes early
-when free heap falls below 20 KB or the largest block falls below 8 KB.
+logic. On device, all WeRead HTTPS requests (direct Web login/content, progress
+sync, time sync, and managed-service requests) use `esp_http_client` with
+`esp_crt_bundle_attach` for CA bundle and hostname verification, backed by
+`HalTlsMemory` PSRAM allocation on ESP32-S3 boards and a caller-owned 4 KB work
+buffer. `Session` enables HTTP keep-alive on hardware and scrubs all headers
+between reused requests, while `requestVerified` retains a strict single-shot,
+zero-retry contract. Chapter images are streamed to SD and scheduled in batches
+by HTTPS host, so requests for the same host reuse that single connection.
+Redirects are handled manually (auto-redirect disabled), and only
+`weread.qq.com` and its subdomains receive the WeRead Cookie. The connection
+closes before EPUB packaging, cover conversion, clock sync, and chapter-range
+selection, and also closes early when free internal heap falls below 20 KB, the
+largest internal block falls below 8 KB, or PSRAM lacks TLS headroom.
 
 The pinned SDK owns the maximum-fragment request: `HAVE_MAX_FRAGMENT` remains
 enabled and `SecureClient` requests 2 KiB before the handshake. There is no
@@ -162,14 +168,13 @@ Timing includes synchronous SD I/O and must not be interpreted as pure CPU work.
 See the [WeRead README](../../src/activities/apps/weread/README.md) for measurement
 boundaries, cold-cache test records, and unverified hardware checks.
 
-Direct Web login/content requests call `setInsecure()` on hardware: traffic is
-encrypted, but the CA and host identity are not verified. Managed-service
-requests and OTA instead use the verified HTTPS transport; do not apply the
-direct-content limitation to those paths. Direct session credentials and content
-remain vulnerable to a man-in-the-middle attacker. The native simulator takes
-a different path, `WeReadHttpClient -> simulator esp_http_client shim -> curl`,
-and uses the host trust store for certificate verification. WeRead uses an
-unofficial Web protocol and may stop working when the service changes.
+All hardware WeRead HTTPS requests verify the server certificate chain against
+the embedded ESP-IDF CA bundle and validate the target hostname, with zero
+`setInsecure()` fallback. Unreachable or certificate-invalid third-party image
+URLs are skipped without aborting book downloads. The native simulator uses
+`WeReadHttpClient -> simulator esp_http_client shim -> curl` with the host trust
+store. WeRead uses an unofficial Web protocol and may stop working when the
+service changes.
 
 ## WeRead progress sync
 

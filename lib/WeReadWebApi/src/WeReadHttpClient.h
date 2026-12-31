@@ -6,11 +6,7 @@
 
 #include "WeReadNetworkDiagnostic.h"
 
-#if defined(FREEINK_NET_WOLFSSL) && !defined(CROSSPOINT_EMULATED)
-#include <SecureClient.h>
-#else
 #include <esp_http_client.h>
-#endif
 
 namespace WeReadHttpClient {
 
@@ -36,7 +32,7 @@ struct RequestOptions {
   size_t bodySize = 0;
   const Header* headers = nullptr;
   size_t headerCount = 0;
-  int timeoutMs = 60000;
+  int timeoutMs = 15000;
   uint8_t* readBuffer = nullptr;
   size_t readBufferSize = 0;
   NetworkDiagnostic* diagnostic = nullptr;
@@ -67,11 +63,7 @@ class Session {
  private:
   friend Result request(Session& session, const char* url, const RequestOptions& options, const DataCallback& onData,
                         const HeaderCallback& onHeader, int& status);
-#if defined(FREEINK_NET_WOLFSSL) && !defined(CROSSPOINT_EMULATED)
-  freeink::SecureClient client_;
-#else
   esp_http_client_handle_t client_ = nullptr;
-#endif
   char host_[128] = {};
   uint32_t newConnections_ = 0;
   uint32_t reusedRequests_ = 0;
@@ -80,10 +72,12 @@ class Session {
 bool parseHttpsUrl(const char* url, HttpsUrlView& view);
 bool extractHttpsHost(const char* url, char* host, size_t hostSize);
 bool networkReady();
-// Always use the CA-bundle-verifying transport, even in wolfSSL builds.
-// One connection per request; never fall back to an unverified connection.
+// Always use the CA-bundle-verifying transport with a fresh single connection
+// and zero transport-level retries; never fall back to an unverified connection.
 Result requestVerified(const char* url, const RequestOptions& options, const DataCallback& onData,
                        const HeaderCallback& onHeader, int& status);
+// CA-bundle-verifying transport. Stateless request() uses a single connection;
+// Session overloads enable HTTP keep-alive on hardware and scrub headers per request.
 Result request(const char* url, const RequestOptions& options, const DataCallback& onData,
                const HeaderCallback& onHeader, int& status);
 Result request(Session& session, const char* url, const RequestOptions& options, const DataCallback& onData,

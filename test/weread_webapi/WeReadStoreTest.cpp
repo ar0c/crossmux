@@ -1045,14 +1045,46 @@ TEST_F(WeReadStoreTest, PersistsFixedBookOptionsAndDefaultsOnMissingOrCorruptFil
   WeReadStore::BookOptions options;
   EXPECT_FALSE(WeReadStore::loadBookOptions("/work", options));
   EXPECT_EQ(options.imagePolicy, WeReadStore::ImagePolicy::Embed);
+  EXPECT_EQ(options.cacheMode, WeReadStore::BookCacheMode::FullBook);
 
   options.imagePolicy = WeReadStore::ImagePolicy::Exclude;
+  options.cacheMode = WeReadStore::BookCacheMode::OnlineWindow;
+  options.firstChapter = 250;
+  options.lastChapter = 254;
+  options.totalChapters = 500;
   ASSERT_TRUE(WeReadStore::saveBookOptions("/work", options));
-  EXPECT_EQ(std::filesystem::file_size(hostPath("/work/options.bin")), 8U);
+  EXPECT_EQ(std::filesystem::file_size(hostPath("/work/options.bin")), 24U);
   WeReadStore::BookOptions loaded;
   ASSERT_TRUE(WeReadStore::loadBookOptions("/work", loaded));
   EXPECT_EQ(loaded.imagePolicy, WeReadStore::ImagePolicy::Exclude);
+  EXPECT_EQ(loaded.cacheMode, WeReadStore::BookCacheMode::OnlineWindow);
+  EXPECT_EQ(loaded.firstChapter, 250U);
+  EXPECT_EQ(loaded.lastChapter, 254U);
+  EXPECT_EQ(loaded.totalChapters, 500U);
   EXPECT_FALSE(Storage.exists("/work/options.bin.part"));
+
+  // Reject out-of-range chapter bounds.
+  WeReadStore::BookOptions badRange = options;
+  badRange.lastChapter = 500;
+  EXPECT_FALSE(WeReadStore::saveBookOptions("/work", badRange));
+
+  // Legacy 8-byte v1 options.bin remains readable as FullBook.
+  {
+    struct LegacyBookOptionsV1 {
+      uint32_t magic;
+      uint16_t version;
+      WeReadStore::ImagePolicy imagePolicy;
+      uint8_t reserved;
+    } legacy{WeReadStore::kBookOptionsMagic, WeReadStore::kBookOptionsVersionV1, WeReadStore::ImagePolicy::Exclude, 0};
+    std::ofstream v1(hostPath("/work/options.bin"), std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(v1.good());
+    v1.write(reinterpret_cast<const char*>(&legacy), sizeof(legacy));
+  }
+  ASSERT_TRUE(WeReadStore::loadBookOptions("/work", loaded));
+  EXPECT_EQ(loaded.version, WeReadStore::kBookOptionsVersion);
+  EXPECT_EQ(loaded.imagePolicy, WeReadStore::ImagePolicy::Exclude);
+  EXPECT_EQ(loaded.cacheMode, WeReadStore::BookCacheMode::FullBook);
+  EXPECT_EQ(loaded.totalChapters, 0U);
 
   std::fstream corrupt(hostPath("/work/options.bin"), std::ios::binary | std::ios::in | std::ios::out);
   ASSERT_TRUE(corrupt.good());
@@ -1060,6 +1092,7 @@ TEST_F(WeReadStoreTest, PersistsFixedBookOptionsAndDefaultsOnMissingOrCorruptFil
   corrupt.close();
   EXPECT_FALSE(WeReadStore::loadBookOptions("/work", loaded));
   EXPECT_EQ(loaded.imagePolicy, WeReadStore::ImagePolicy::Embed);
+  EXPECT_EQ(loaded.cacheMode, WeReadStore::BookCacheMode::FullBook);
 }
 
 TEST_F(WeReadStoreTest, PersistsAndValidatesOneShotInitialProgress) {
@@ -1694,6 +1727,134 @@ TEST_F(WeReadStoreTest, BrowseParserCapsTheFinalReviewPageAtTenRecords) {
   EXPECT_EQ(header.count, 10U);
   EXPECT_NE(header.flags & WeReadBrowse::kPageResponseTruncated, 0U);
   EXPECT_NE(header.flags & WeReadBrowse::kPageHasMore, 0U);
+}
+
+TEST_F(WeReadStoreTest, SyncStatePersistsAtomicallyAndRejectsCorruption) {
+  ASSERT_TRUE(WeReadStore::ensureRoot());
+  const std::string dir = WeReadStore::bookDirectory("sync-book-1");
+  WeReadStore::SyncState in{};
+  in.flags = WeReadStore::kSyncFlagLocalDirty | WeReadStore::kSyncFlagBaselinePendingVerify;
+  in.baselineUpdateTime = 1767225600;
+  in.baselineChapterOffset = 4321;
+  in.baselineMillionths = 345678;
+  std::strcpy(in.baselineChapterUid, "ch-42");
+  in.localTocIndex = 7;
+  in.localChapterOffset = 9876;
+
+  ASSERT_TRUE(WeReadStore::saveSyncState(dir, in));
+  WeReadStore::SyncState out{};
+  ASSERT_TRUE(WeReadStore::loadSyncState(dir, out));
+  EXPECT_EQ(out.magic, WeReadStore::kSyncStateMagic);
+  EXPECT_EQ(out.version, WeReadStore::kSyncStateVersion);
+  EXPECT_TRUE(out.localDirty());
+  EXPECT_TRUE(out.baselinePendingVerify());
+  EXPECT_FALSE(out.conflictPending());
+  EXPECT_EQ(out.baselineUpdateTime, in.baselineUpdateTime);
+  EXPECT_EQ(out.baselineChapterOffset, in.baselineChapterOffset);
+  EXPECT_EQ(out.baselineMillionths, in.baselineMillionths);
+  EXPECT_STREQ(out.baselineChapterUid, "ch-42");
+  EXPECT_EQ(out.localTocIndex, 7U);
+  EXPECT_EQ(out.localChapterOffset, 9876U);
+
+  // Flip a byte and verify CRC32 rejects the damaged record.
+  {
+    HalFile damaged = Storage.open(WeReadStore::syncStatePath(dir).c_str(), O_RDWR);
+    ASSERT_TRUE(damaged.isOpen());
+    uint8_t byte = 0;
+    ASSERT_TRUE(damaged.seek(12));
+    ASSERT_EQ(damaged.read(&byte, 1), 1);
+    byte ^= 0x01;
+    ASSERT_TRUE(damaged.seek(12));
+    ASSERT_EQ(damaged.write(&byte, 1), 1);
+  }
+  WeReadStore::SyncState corrupted{};
+  EXPECT_FALSE(WeReadStore::loadSyncState(dir, corrupted));
+  EXPECT_EQ(corrupted.baselineUpdateTime, 0U);
+  EXPECT_EQ(corrupted.flags, 0U);
+}
+
+TEST_F(WeReadStoreTest, SyncStateThreeWayCasDecisionsPreventSilentOverwrites) {
+  using namespace WeReadStore;
+  SyncState clean{};
+  clean.baselineUpdateTime = 1000;
+  EXPECT_EQ(decideAutoPull(clean, true, 2000, true), AutoSyncDecision::NoOp);
+  EXPECT_EQ(decideAutoPull(clean, true, 2000, false), AutoSyncDecision::ApplyRemote);
+  EXPECT_EQ(decideAutoPull(clean, true, 1000, false), AutoSyncDecision::NoOp);
+  EXPECT_EQ(decideAutoPull(SyncState{}, true, 2000, false), AutoSyncDecision::Conflict);
+  EXPECT_EQ(decideAutoPull(SyncState{}, false, 2000, false), AutoSyncDecision::ApplyRemote);
+
+  SyncState dirty = clean;
+  dirty.flags = kSyncFlagLocalDirty;
+  EXPECT_EQ(decideAutoPull(dirty, true, 2000, false), AutoSyncDecision::Conflict);
+  EXPECT_EQ(decideAutoPull(dirty, true, 1000, false), AutoSyncDecision::NoOp);
+
+  EXPECT_EQ(decideAutoPush(dirty, 1000, true), AutoSyncDecision::NoOp);
+  EXPECT_EQ(decideAutoPush(dirty, 1000, false), AutoSyncDecision::UploadLocal);
+  EXPECT_EQ(decideAutoPush(dirty, 2000, false), AutoSyncDecision::Conflict);
+  EXPECT_EQ(decideAutoPush(clean, 1000, false), AutoSyncDecision::NoOp);
+  dirty.flags |= kSyncFlagConflictPending;
+  EXPECT_EQ(decideAutoPush(dirty, 1000, false), AutoSyncDecision::Conflict);
+}
+
+TEST_F(WeReadStoreTest, ComputesOnlineReadingSlidingWindowsAndWholeBookWordRange) {
+  using namespace WeReadStore;
+  uint32_t first = 99;
+  uint32_t last = 99;
+  EXPECT_FALSE(computeOnlineWindow(0, 0, OnlineWindowAlign::Forward, first, last));
+
+  ASSERT_TRUE(computeOnlineWindow(0, 500, OnlineWindowAlign::Forward, first, last));
+  EXPECT_EQ(first, 0U);
+  EXPECT_EQ(last, 4U);
+
+  ASSERT_TRUE(computeOnlineWindow(250, 500, OnlineWindowAlign::Forward, first, last));
+  EXPECT_EQ(first, 250U);
+  EXPECT_EQ(last, 254U);
+
+  // Forward slide keeps 1-chapter local overlap (ch254) and loads [254..258].
+  ASSERT_TRUE(computeOnlineWindow(255, 500, OnlineWindowAlign::OverlapPrevious, first, last));
+  EXPECT_EQ(first, 254U);
+  EXPECT_EQ(last, 258U);
+
+  // Backward slide keeps 1-chapter local overlap (ch250) and loads [246..250].
+  ASSERT_TRUE(computeOnlineWindow(249, 500, OnlineWindowAlign::BackwardOverlapNext, first, last));
+  EXPECT_EQ(first, 246U);
+  EXPECT_EQ(last, 250U);
+
+  // Near start / end clamps cleanly.
+  ASSERT_TRUE(computeOnlineWindow(1, 500, OnlineWindowAlign::BackwardOverlapNext, first, last));
+  EXPECT_EQ(first, 0U);
+  EXPECT_EQ(last, 2U);
+  ASSERT_TRUE(computeOnlineWindow(499, 500, OnlineWindowAlign::OverlapPrevious, first, last));
+  EXPECT_EQ(first, 498U);
+  EXPECT_EQ(last, 499U);
+  ASSERT_TRUE(computeOnlineWindow(0, 3, OnlineWindowAlign::Forward, first, last));
+  EXPECT_EQ(first, 0U);
+  EXPECT_EQ(last, 2U);
+
+  // Whole-book word range prevents a 5/500 window from reporting 100%.
+  ASSERT_TRUE(ensureRoot());
+  const std::string toc = tocPath("window-words-book");
+  ASSERT_TRUE(Storage.ensureDirectoryExists(bookDirectory("window-words-book").c_str()));
+  IndexWriter writer;
+  ASSERT_TRUE(writer.begin(toc, kTocMagic, sizeof(TocRecord)));
+  for (uint32_t i = 0; i < 500; ++i) {
+    TocRecord rec;
+    snprintf(rec.chapterUid, sizeof(rec.chapterUid), "ch-%u", i);
+    rec.wordCount = 1000;
+    rec.chapterIdx = i;
+    ASSERT_TRUE(writer.append(&rec));
+  }
+  ASSERT_TRUE(writer.finish());
+
+  uint64_t before = 0;
+  uint32_t chWords = 0;
+  uint64_t total = 0;
+  ASSERT_TRUE(computeBookWordRange(toc, 4, before, chWords, total));
+  EXPECT_EQ(before, 4000ULL);
+  EXPECT_EQ(chWords, 1000U);
+  EXPECT_EQ(total, 500000ULL);
+  const float pctAtEndOfCh4 = static_cast<float>(before + chWords) / static_cast<float>(total);
+  EXPECT_NEAR(pctAtEndOfCh4, 0.01f, 0.0001f);
 }
 
 }  // namespace

@@ -841,13 +841,17 @@ location is not migrated or read.
   image list for the OPF manifest and ZIP packaging pass.
   `images.work` is always rebuilt from `WRI4`, may be deleted after interruption,
   and is removed when the job finishes; it is not a durable cache format.
-- Per-book `options.bin` is an atomic fixed 8-byte `WRO1` record:
-  `uint32 magic` (`0x314F5257`), `uint16 version` (`1`), `uint8 imagePolicy`,
-  and one zero reserved byte. Policy `0` embeds validated images and policy `1`
-  excludes image requests and EPUB image entries while retaining `WRI4` and
-  existing image files. Missing, truncated, unknown-policy, or otherwise
-  damaged records fall back to policy `0`. The record is replaced only after a
-  generated EPUB succeeds; a directly returned complete EPUB remains unchanged.
+- Per-book `options.bin` is an atomic fixed 24-byte `WRO1` record (version `2`;
+  legacy 8-byte version `1` records remain readable and default to `FullBook`
+  with zero chapter bounds): `uint32 magic` (`0x314F5257`),
+  `uint16 version` (`2`), `uint8 imagePolicy` (`0` = `Embed`, `1` = `Exclude`),
+  `uint8 cacheMode` (`0` = `FullBook`, `1` = `ManualRange`,
+  `2` = `OnlineWindow`), `uint32 firstChapter`, `uint32 lastChapter`,
+  `uint32 totalChapters`, and `uint32 reserved` (`0`). When `totalChapters > 0`,
+  `firstChapter <= lastChapter < totalChapters` must hold. Missing, truncated,
+  unknown-policy, unknown-mode, out-of-range, or otherwise damaged records fall
+  back to `Embed` + `FullBook`. The record is replaced only after a generated
+  EPUB succeeds; a directly returned complete EPUB removes it.
 - Per-book `initial-progress.bin` is an atomic fixed 8-byte `WRP1` record:
   `uint32 magic` (`0x31505257`) followed by a whole-book progress value as
   `uint32 millionths` (`0`–`1000000`). It is written only after the cached EPUB
@@ -858,6 +862,17 @@ location is not migrated or read.
   removes this record; otherwise a positive value is applied once and removed
   after the resulting reader progress is saved atomically. Invalid and
   zero-valued records are removed and use the normal EPUB text start.
+- Per-book `sync-state.bin` is an atomic fixed 96-byte `WRSY` record protected
+  by CRC32: `uint32 magic` (`0x59535257`), `uint16 version` (`1`), `uint8 flags`
+  (bit 0 `localDirty`, bit 1 `conflictPending`, bit 2 `baselinePendingVerify`,
+  bit 3 `pendingWindowEnd` to land on the last page of `localTocIndex` after a
+  backward `OnlineWindow` slide), one zero reserved byte,
+  `uint32 baselineUpdateTime`, `uint32 baselineChapterOffset`,
+  `uint32 baselineMillionths`, NUL-terminated `char baselineChapterUid[64]`,
+  `uint32 localChapterOffset`, `uint32 localTocIndex`, and `uint32 crc32`
+  computed over the preceding 92 bytes. Corrupt, truncated, unknown-version, or
+  CRC-mismatched files are rejected as absent so automatic sync never silently
+  overwrites either side.
 - Per-book `detail.bin` starts with a fixed 1024-byte `WBD1` header followed
   immediately by the decoded UTF-8 introduction. The version-1 header contains
   `uint32 magic` (`0x31444257`), `uint16 version`, `uint16 headerSize`,

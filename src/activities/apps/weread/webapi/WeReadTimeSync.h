@@ -9,6 +9,10 @@
 
 struct ReadingDayStats;
 
+namespace WeReadHttpClient {
+class Session;
+}
+
 namespace WeReadTimeSync {
 struct Source {
   const char* book;
@@ -84,4 +88,10 @@ bool prepareForSleep();
 bool canContinueIn(const char* activityName, bool reader, bool home);
 bool ownsWifi();
 void releaseWifi();
+// Fast local check whether a device-owned book has unhanded service time.
+bool hasPendingServiceTime(const Source& source, const char* account);
+// Synchronous bounded WRS1 service handoff reusing an existing Keep-Alive
+// Session (sleep auto-sync). Never performs direct paced uploads.
+bool handoffServiceOnSession(const Source& source, const char* account, WeReadHttpClient::Session* session,
+                             int timeoutMs, unsigned long deadlineMs);
 }  // namespace WeReadTimeSync

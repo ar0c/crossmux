@@ -622,6 +622,8 @@ std::string imageWorkPath(const std::string& bookDir) { return bookDir + "/image
 
 std::string optionsPath(const std::string& bookDir) { return bookDir + "/options.bin"; }
 
+std::string syncStatePath(const std::string& bookDir) { return bookDir + "/sync-state.bin"; }
+
 std::string initialProgressPath(const char* bookId) { return bookDirectory(bookId) + "/initial-progress.bin"; }
 
 std::string detailPath(const std::string& bookDir) { return bookDir + "/detail.bin"; }
@@ -663,6 +665,62 @@ bool findBookIdForPath(const std::string& path, char* bookId, const size_t bookI
     return true;
   }
   return false;
+}
+
+bool findShelfBookById(const char* bookId, ShelfRecord& record) {
+  record = {};
+  if (!bookId || !bookId[0]) return false;
+  HalFile shelf;
+  uint32_t count = 0;
+  if (!openShelf(shelf, count)) return false;
+  ShelfRecord candidate;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!readShelfRecord(shelf, i, candidate)) return false;
+    if (strcmp(candidate.bookId, bookId) != 0) continue;
+    record = candidate;
+    return true;
+  }
+  return false;
+}
+
+bool computeOnlineWindow(const uint32_t anchorChapter, const uint32_t totalChapters, const OnlineWindowAlign align,
+                         uint32_t& firstChapter, uint32_t& lastChapter) {
+  if (totalChapters == 0) return false;
+  const uint32_t clamped = std::min(anchorChapter, totalChapters - 1);
+  const uint32_t span = kOnlineWindowChapters - 1;
+  switch (align) {
+    case OnlineWindowAlign::Forward:
+      firstChapter = clamped;
+      lastChapter = std::min(totalChapters - 1, firstChapter + span);
+      return true;
+    case OnlineWindowAlign::OverlapPrevious:
+      firstChapter = clamped > 0 ? clamped - 1 : 0;
+      lastChapter = std::min(totalChapters - 1, firstChapter + span);
+      return true;
+    case OnlineWindowAlign::BackwardOverlapNext:
+      lastChapter = std::min(totalChapters - 1, clamped + 1);
+      firstChapter = lastChapter >= span ? lastChapter - span : 0;
+      return true;
+  }
+  return false;
+}
+
+bool computeBookWordRange(const std::string& path, const uint32_t tocIndex, uint64_t& wordsBefore,
+                          uint32_t& chapterWords, uint64_t& totalWords) {
+  wordsBefore = 0;
+  chapterWords = 0;
+  totalWords = 0;
+  HalFile toc;
+  uint32_t count = 0;
+  if (!openToc(path, toc, count) || tocIndex >= count) return false;
+  TocRecord record;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!readTocRecord(toc, i, record)) return false;
+    if (i < tocIndex) wordsBefore += record.wordCount;
+    if (i == tocIndex) chapterWords = record.wordCount;
+    totalWords += record.wordCount;
+  }
+  return true;
 }
 
 bool parseGeneratedChapterHref(const std::string& href, uint32_t& tocIndex) {
@@ -792,15 +850,47 @@ bool mapChapterToFraction(const std::string& path, const char* chapterUid, const
   return mapChapterToPosition(path, chapterUid, chapterOffset, tocIndex, chapterFraction, fraction);
 }
 
+bool validBookOptions(const BookOptions& options) {
+  if (options.magic != kBookOptionsMagic || options.version != kBookOptionsVersion || options.reserved != 0) {
+    return false;
+  }
+  if (options.imagePolicy != ImagePolicy::Embed && options.imagePolicy != ImagePolicy::Exclude) return false;
+  if (options.cacheMode != BookCacheMode::FullBook && options.cacheMode != BookCacheMode::ManualRange &&
+      options.cacheMode != BookCacheMode::OnlineWindow) {
+    return false;
+  }
+  if (options.totalChapters == 0) return options.firstChapter == 0 && options.lastChapter == 0;
+  return options.firstChapter <= options.lastChapter && options.lastChapter < options.totalChapters;
+}
+
 bool loadBookOptions(const std::string& bookDir, BookOptions& options) {
   options = {};
   const std::string path = optionsPath(bookDir);
   if (!Storage.exists(path.c_str())) return false;
   HalFile file;
-  if (!Storage.openFileForRead("WR", path, file) || file.fileSize64() != sizeof(options) ||
-      file.read(&options, sizeof(options)) != static_cast<int>(sizeof(options)) || options.magic != kBookOptionsMagic ||
-      options.version != kBookOptionsVersion || options.reserved != 0 ||
-      (options.imagePolicy != ImagePolicy::Embed && options.imagePolicy != ImagePolicy::Exclude)) {
+  if (!Storage.openFileForRead("WR", path, file)) return false;
+  const uint64_t size = file.fileSize64();
+  if (size == 8) {
+    struct BookOptionsV1 {
+      uint32_t magic;
+      uint16_t version;
+      ImagePolicy imagePolicy;
+      uint8_t reserved;
+    } legacy{};
+    static_assert(sizeof(BookOptionsV1) == 8);
+    if (file.read(&legacy, sizeof(legacy)) != static_cast<int>(sizeof(legacy)) || legacy.magic != kBookOptionsMagic ||
+        legacy.version != kBookOptionsVersionV1 || legacy.reserved != 0 ||
+        (legacy.imagePolicy != ImagePolicy::Embed && legacy.imagePolicy != ImagePolicy::Exclude)) {
+      options = {};
+      return false;
+    }
+    options = {};
+    options.imagePolicy = legacy.imagePolicy;
+    options.cacheMode = BookCacheMode::FullBook;
+    return true;
+  }
+  if (size != sizeof(options) || file.read(&options, sizeof(options)) != static_cast<int>(sizeof(options)) ||
+      !validBookOptions(options)) {
     options = {};
     return false;
   }
@@ -808,10 +898,7 @@ bool loadBookOptions(const std::string& bookDir, BookOptions& options) {
 }
 
 bool saveBookOptions(const std::string& bookDir, const BookOptions& options) {
-  if (options.magic != kBookOptionsMagic || options.version != kBookOptionsVersion || options.reserved != 0 ||
-      (options.imagePolicy != ImagePolicy::Embed && options.imagePolicy != ImagePolicy::Exclude)) {
-    return false;
-  }
+  if (!validBookOptions(options)) return false;
   const std::string finalPath = optionsPath(bookDir);
   const std::string partPath = finalPath + ".part";
   if (Storage.exists(partPath.c_str())) Storage.remove(partPath.c_str());
@@ -823,6 +910,83 @@ bool saveBookOptions(const std::string& bookDir, const BookOptions& options) {
   }
   file.flush();
   file.close();
+  return atomicReplace(partPath, finalPath);
+}
+
+AutoSyncDecision decideAutoPull(const SyncState& state, const bool hasSavedProgress, const uint32_t remoteUpdateTime,
+                                const bool samePosition) {
+  if (samePosition) return AutoSyncDecision::NoOp;
+  if (state.conflictPending()) return AutoSyncDecision::Conflict;
+  if (state.localDirty()) {
+    if ((state.baselineUpdateTime == 0 && remoteUpdateTime > 0) || remoteUpdateTime > state.baselineUpdateTime) {
+      return AutoSyncDecision::Conflict;
+    }
+    return AutoSyncDecision::NoOp;
+  }
+  if (state.baselineUpdateTime == 0 && hasSavedProgress) return AutoSyncDecision::Conflict;
+  if (remoteUpdateTime > state.baselineUpdateTime) return AutoSyncDecision::ApplyRemote;
+  return AutoSyncDecision::NoOp;
+}
+
+AutoSyncDecision decideAutoPush(const SyncState& state, const uint32_t remoteUpdateTime, const bool samePosition) {
+  if (samePosition) return AutoSyncDecision::NoOp;
+  if (state.conflictPending()) return AutoSyncDecision::Conflict;
+  if (!state.localDirty()) return AutoSyncDecision::NoOp;
+  if (state.baselineUpdateTime == 0 || remoteUpdateTime != state.baselineUpdateTime) return AutoSyncDecision::Conflict;
+  return AutoSyncDecision::UploadLocal;
+}
+
+bool loadSyncState(const std::string& bookDir, SyncState& state) {
+  state = {};
+  const std::string path = syncStatePath(bookDir);
+  if (!Storage.exists(path.c_str())) return false;
+  HalFile file;
+  if (!Storage.openFileForRead("WR", path, file) || file.fileSize64() != sizeof(state) ||
+      file.read(&state, sizeof(state)) != static_cast<int>(sizeof(state))) {
+    state = {};
+    return false;
+  }
+  constexpr uint8_t kKnownFlags =
+      kSyncFlagLocalDirty | kSyncFlagConflictPending | kSyncFlagBaselinePendingVerify | kSyncFlagPendingWindowEnd;
+  const uint32_t expectedCrc =
+      WeReadProtocol::crc32Update(0xFFFFFFFFu, reinterpret_cast<const uint8_t*>(&state), offsetof(SyncState, crc32)) ^
+      0xFFFFFFFFu;
+  if (state.magic != kSyncStateMagic || state.version != kSyncStateVersion || (state.flags & ~kKnownFlags) != 0 ||
+      state.reserved != 0 || state.baselineMillionths > 1000000u ||
+      !boundedString(state.baselineChapterUid, sizeof(state.baselineChapterUid)) || state.crc32 != expectedCrc) {
+    state = {};
+    return false;
+  }
+  return true;
+}
+
+bool saveSyncState(const std::string& bookDir, SyncState state) {
+  constexpr uint8_t kKnownFlags =
+      kSyncFlagLocalDirty | kSyncFlagConflictPending | kSyncFlagBaselinePendingVerify | kSyncFlagPendingWindowEnd;
+  state.magic = kSyncStateMagic;
+  state.version = kSyncStateVersion;
+  state.reserved = 0;
+  if ((state.flags & ~kKnownFlags) != 0 || state.baselineMillionths > 1000000u ||
+      !boundedString(state.baselineChapterUid, sizeof(state.baselineChapterUid))) {
+    return false;
+  }
+  state.crc32 =
+      WeReadProtocol::crc32Update(0xFFFFFFFFu, reinterpret_cast<const uint8_t*>(&state), offsetof(SyncState, crc32)) ^
+      0xFFFFFFFFu;
+  if (!ensureRoot() || !Storage.ensureDirectoryExists(bookDir.c_str())) return false;
+  const std::string finalPath = syncStatePath(bookDir);
+  const std::string partPath = finalPath + ".part";
+  if (Storage.exists(partPath.c_str())) Storage.remove(partPath.c_str());
+  bool written = false;
+  {
+    HalFile file;
+    written = Storage.openFileForWrite("WR", partPath, file) && file.write(&state, sizeof(state)) == sizeof(state);
+    if (written) file.flush();
+  }
+  if (!written) {
+    if (Storage.exists(partPath.c_str())) Storage.remove(partPath.c_str());
+    return false;
+  }
   return atomicReplace(partPath, finalPath);
 }
 
