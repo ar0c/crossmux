@@ -14,13 +14,14 @@ namespace WeReadHttpClient {
 Session::~Session() = default;
 Result requestVerified(const char* url, const RequestOptions& o, const DataCallback& data, const HeaderCallback&,
                        int& status) {
+  const bool isPair = std::string(url).starts_with("https://wesync.ar0c.com/api/v1/pair/");
   assert(std::string(url).starts_with("https://wesync.ar0c.com/api/v1/"));
   bool auth = false, agent = false;
   for (size_t i = 0; i < o.headerCount; ++i) {
     if (!strcmp(o.headers[i].name, "Authorization")) auth = std::string(o.headers[i].value).starts_with("Bearer ");
     if (!strcmp(o.headers[i].name, "User-Agent")) agent = !strcmp(o.headers[i].value, "weread-sync-device/0.1");
   }
-  assert(auth && agent);
+  assert((isPair || auth) && agent);
   // Match the production transport's input gate before accepting a request.
   if (!o.readBuffer || o.readBufferSize < 2) {
     status = -1;
@@ -152,6 +153,38 @@ int main() {
   responseCode = 200;
   reply = batchReply;
   assert(c.exchangeBatch(v.identity(), batch) == ServiceClient::Result::Accepted && lastBody == immutableBody);
-  std::cout << "PASS production service client: TLS entrypoint, account check, stable POST, GET-only recovery, strict "
-               "receipts\n";
+
+  // QR device pairing: start -> waiting -> approved -> atomic save + live /api/v1/device verify + rollback on failure.
+  ServicePairing pairing;
+  const std::string pairId(32, 'a');
+  const std::string claimSecret(64, 'b');
+  responseCode = 201;
+  reply = "{\"pair_id\":\"" + pairId + "\",\"claim_secret\":\"" + claimSecret +
+          "\",\"confirm_code\":\"482917\",\"verify_url\":\"https://evil.example/?pair=" + pairId + "\"}";
+  assert(!pairing.start("CrossMux PaperMono", "papermono"));
+  reply = "{\"pair_id\":\"" + pairId + "\",\"claim_secret\":\"" + claimSecret +
+          "\",\"confirm_code\":\"482917\",\"verify_url\":\"https://wesync.ar0c.com/?pair=" + pairId + "\"}";
+  assert(pairing.start("CrossMux PaperMono", "papermono"));
+  assert(std::string(pairing.confirmCode()) == "482917");
+  assert(std::string(pairing.verifyUrl()) == "https://wesync.ar0c.com/?pair=" + pairId);
+
+  responseCode = 200;
+  reply = R"({"status":"waiting"})";
+  assert(pairing.poll() == ServicePairing::PollState::Waiting);
+  reply = R"({"status":"approved","account":"789","device_id":"111122223333444455556666","token":"111122223333444455556666.newtok"})";
+  assert(pairing.poll() == ServicePairing::PollState::Approved);
+  // Failed verification must roll back previous service.conf untouched.
+  reply = R"({"account":"999","device_id":"wrong"})";
+  assert(!pairing.saveAndVerify());
+  assert(std::string(fakeStorage::files["/WeReadSync/service.conf"].begin(),
+                     fakeStorage::files["/WeReadSync/service.conf"].end()) == cfg);
+  // Successful verification commits exact 3-line service.conf.
+  reply = R"({"account":"789","device_id":"111122223333444455556666","time_batch_limit":16})";
+  assert(pairing.saveAndVerify());
+  assert(std::string(fakeStorage::files["/WeReadSync/service.conf"].begin(),
+                     fakeStorage::files["/WeReadSync/service.conf"].end()) ==
+         "789\n111122223333444455556666\n111122223333444455556666.newtok\n");
+  assert(!fakeStorage::files.count("/WeReadSync/service.conf.bak"));
+  std::cout << "PASS production service client + QR pairing: TLS entrypoint, account check, stable POST, GET-only "
+               "recovery, strict receipts, rollback\n";
 }

@@ -549,5 +549,308 @@ ServiceClient::Result ServiceClient::exchangeBatch(const Identity& source, Servi
   if (!ok) return http == 429 ? Result::Full : Result::Failed;
   return response.review ? Result::Review : Result::Accepted;
 }
+
+namespace {
+bool isSafeConfigToken(const char* s) {
+  if (!s || !*s) return false;
+  for (size_t i = 0; s[i]; ++i) {
+    const char c = s[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+          c == '-'))
+      return false;
+  }
+  return true;
+}
+
+bool isLowerHexLen(const char* s, const size_t expected) {
+  if (!s || std::strlen(s) != expected) return false;
+  for (size_t i = 0; i < expected; ++i) {
+    const char c = s[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  }
+  return true;
+}
+
+bool isDigitsLen(const char* s, const size_t expected) {
+  if (!s || std::strlen(s) != expected) return false;
+  for (size_t i = 0; i < expected; ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+  }
+  return true;
+}
+
+void wipeBuf(char* buf, size_t len) {
+  volatile char* p = buf;
+  while (len--) *p++ = 0;
+}
+
+void copySanitizedJsonValue(const char* in, char* out, const size_t outSize, const char* fallback) {
+  size_t pos = 0;
+  if (in) {
+    for (size_t i = 0; in[i] && pos + 1 < outSize; ++i) {
+      const unsigned char c = static_cast<unsigned char>(in[i]);
+      if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') out[pos++] = static_cast<char>(c);
+    }
+  }
+  if (pos == 0 && fallback) {
+    for (size_t i = 0; fallback[i] && pos + 1 < outSize; ++i) out[pos++] = fallback[i];
+  }
+  out[pos] = '\0';
+}
+}  // namespace
+
+ServicePairing::~ServicePairing() { clear(); }
+
+void ServicePairing::clear() {
+  wipeBuf(pairId_, sizeof(pairId_));
+  wipeBuf(claimSecret_, sizeof(claimSecret_));
+  wipeBuf(confirmCode_, sizeof(confirmCode_));
+  wipeBuf(verifyUrl_, sizeof(verifyUrl_));
+  wipeBuf(account_, sizeof(account_));
+  wipeBuf(device_, sizeof(device_));
+  wipeBuf(token_, sizeof(token_));
+}
+
+bool ServicePairing::start(const char* deviceName, const char* boardTag) {
+  clear();
+  char safeName[64]{};
+  char safeBoard[32]{};
+  copySanitizedJsonValue(deviceName, safeName, sizeof(safeName), "CrossMux Reader");
+  copySanitizedJsonValue(boardTag, safeBoard, sizeof(safeBoard), "");
+  char body[160]{};
+  const int bodyLen =
+      std::snprintf(body, sizeof(body), "{\"device_name\":\"%s\",\"board\":\"%s\"}", safeName, safeBoard);
+  if (bodyLen <= 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) return false;
+
+  struct StartParse {
+    ServicePairing* self;
+    char key[24]{};
+    unsigned depth = 0, roots = 0;
+    bool bad = false;
+  } state{this};
+
+  JsonCallbacks cb{};
+  cb.ctx = &state;
+  cb.onObjectStart = [](void* p) {
+    auto& s = *static_cast<StartParse*>(p);
+    if (s.depth == 0) ++s.roots;
+    if (++s.depth > 1 || s.roots > 1) s.bad = true;
+  };
+  cb.onObjectEnd = [](void* p) {
+    auto& s = *static_cast<StartParse*>(p);
+    if (!s.depth)
+      s.bad = true;
+    else
+      --s.depth;
+  };
+  cb.onKey = [](void* p, const char* k, size_t n) {
+    auto& s = *static_cast<StartParse*>(p);
+    if (s.depth != 1) return;
+    const size_t copy = n < sizeof(s.key) - 1 ? n : sizeof(s.key) - 1;
+    std::memcpy(s.key, k, copy);
+    s.key[copy] = '\0';
+  };
+  cb.onString = [](void* p, const char* v, size_t n) {
+    auto& s = *static_cast<StartParse*>(p);
+    if (s.depth != 1) return;
+    const auto store = [&](char* dst, size_t cap) {
+      if (n >= cap) {
+        s.bad = true;
+        return;
+      }
+      std::memcpy(dst, v, n);
+      dst[n] = '\0';
+    };
+    if (!std::strcmp(s.key, "pair_id"))
+      store(s.self->pairId_, sizeof(s.self->pairId_));
+    else if (!std::strcmp(s.key, "claim_secret"))
+      store(s.self->claimSecret_, sizeof(s.self->claimSecret_));
+    else if (!std::strcmp(s.key, "confirm_code"))
+      store(s.self->confirmCode_, sizeof(s.self->confirmCode_));
+    else if (!std::strcmp(s.key, "verify_url"))
+      store(s.self->verifyUrl_, sizeof(s.self->verifyUrl_));
+  };
+
+  StreamingJsonParser parser(cb);
+  WeReadHttpClient::Header headers[] = {{"Content-Type", "application/json"}, {"User-Agent", "weread-sync-device/0.1"}};
+  WeReadHttpClient::RequestOptions options;
+  options.method = "POST";
+  options.headers = headers;
+  options.headerCount = 2;
+  options.timeoutMs = 15000;
+  options.body = reinterpret_cast<const uint8_t*>(body);
+  options.bodySize = static_cast<size_t>(bodyLen);
+  uint8_t readBuffer[512];
+  options.readBuffer = readBuffer;
+  options.readBufferSize = sizeof(readBuffer);
+  int http = 0;
+  size_t received = 0;
+  const auto result = WeReadHttpClient::requestVerified(
+      "https://wesync.ar0c.com/api/v1/pair/start", options,
+      [&](const uint8_t* data, size_t n) {
+        received += n;
+        if (received > 1024) return false;
+        parser.feed(reinterpret_cast<const char*>(data), n);
+        return !parser.hasError() && !state.bad;
+      },
+      {}, http);
+  parser.feed(" ", 1);
+  constexpr const char* kVerifyPrefix = "https://wesync.ar0c.com/?pair=";
+  const bool valid = result == WeReadHttpClient::Result::Ok && (http == 200 || http == 201) && !parser.hasError() &&
+                     !state.bad && state.depth == 0 && state.roots == 1 && isLowerHexLen(pairId_, 32) &&
+                     isLowerHexLen(claimSecret_, 64) && isDigitsLen(confirmCode_, 6) &&
+                     std::strncmp(verifyUrl_, kVerifyPrefix, std::strlen(kVerifyPrefix)) == 0 &&
+                     std::strcmp(verifyUrl_ + std::strlen(kVerifyPrefix), pairId_) == 0;
+  if (!valid) {
+    clear();
+    return false;
+  }
+  return true;
+}
+
+ServicePairing::PollState ServicePairing::poll() {
+  if (!isLowerHexLen(pairId_, 32) || !isLowerHexLen(claimSecret_, 64)) return PollState::Error;
+  char body[160]{};
+  const int bodyLen =
+      std::snprintf(body, sizeof(body), "{\"pair_id\":\"%s\",\"claim_secret\":\"%s\"}", pairId_, claimSecret_);
+  if (bodyLen <= 0 || static_cast<size_t>(bodyLen) >= sizeof(body)) return PollState::Error;
+
+  struct PollParse {
+    ServicePairing* self;
+    char key[24]{};
+    char status[24]{};
+    unsigned depth = 0, roots = 0;
+    bool bad = false;
+  } state{this};
+
+  JsonCallbacks cb{};
+  cb.ctx = &state;
+  cb.onObjectStart = [](void* p) {
+    auto& s = *static_cast<PollParse*>(p);
+    if (s.depth == 0) ++s.roots;
+    if (++s.depth > 1 || s.roots > 1) s.bad = true;
+  };
+  cb.onObjectEnd = [](void* p) {
+    auto& s = *static_cast<PollParse*>(p);
+    if (!s.depth)
+      s.bad = true;
+    else
+      --s.depth;
+  };
+  cb.onKey = [](void* p, const char* k, size_t n) {
+    auto& s = *static_cast<PollParse*>(p);
+    if (s.depth != 1) return;
+    const size_t copy = n < sizeof(s.key) - 1 ? n : sizeof(s.key) - 1;
+    std::memcpy(s.key, k, copy);
+    s.key[copy] = '\0';
+  };
+  cb.onString = [](void* p, const char* v, size_t n) {
+    auto& s = *static_cast<PollParse*>(p);
+    if (s.depth != 1) return;
+    const auto store = [&](char* dst, size_t cap) {
+      if (n >= cap) {
+        s.bad = true;
+        return;
+      }
+      std::memcpy(dst, v, n);
+      dst[n] = '\0';
+    };
+    if (!std::strcmp(s.key, "status"))
+      store(s.status, sizeof(s.status));
+    else if (!std::strcmp(s.key, "account"))
+      store(s.self->account_, sizeof(s.self->account_));
+    else if (!std::strcmp(s.key, "device_id"))
+      store(s.self->device_, sizeof(s.self->device_));
+    else if (!std::strcmp(s.key, "token"))
+      store(s.self->token_, sizeof(s.self->token_));
+  };
+
+  StreamingJsonParser parser(cb);
+  WeReadHttpClient::Header headers[] = {{"Content-Type", "application/json"}, {"User-Agent", "weread-sync-device/0.1"}};
+  WeReadHttpClient::RequestOptions options;
+  options.method = "POST";
+  options.headers = headers;
+  options.headerCount = 2;
+  options.timeoutMs = 15000;
+  options.body = reinterpret_cast<const uint8_t*>(body);
+  options.bodySize = static_cast<size_t>(bodyLen);
+  uint8_t readBuffer[512];
+  options.readBuffer = readBuffer;
+  options.readBufferSize = sizeof(readBuffer);
+  int http = 0;
+  size_t received = 0;
+  const auto result = WeReadHttpClient::requestVerified(
+      "https://wesync.ar0c.com/api/v1/pair/poll", options,
+      [&](const uint8_t* data, size_t n) {
+        received += n;
+        if (received > 1024) return false;
+        parser.feed(reinterpret_cast<const char*>(data), n);
+        return !parser.hasError() && !state.bad;
+      },
+      {}, http);
+  parser.feed(" ", 1);
+  if (result != WeReadHttpClient::Result::Ok) return PollState::Error;
+  if (http == 404) return PollState::Expired;
+  if (http != 200 || parser.hasError() || state.bad || state.depth != 0 || state.roots != 1) return PollState::Error;
+  if (!std::strcmp(state.status, "waiting")) return PollState::Waiting;
+  if (!std::strcmp(state.status, "rejected")) return PollState::Rejected;
+  if (!std::strcmp(state.status, "expired")) return PollState::Expired;
+  if (!std::strcmp(state.status, "approved")) {
+    if (!isSafeConfigToken(account_) || !isSafeConfigToken(device_) || !isSafeConfigToken(token_)) {
+      return PollState::Error;
+    }
+    return PollState::Approved;
+  }
+  return PollState::Error;
+}
+
+bool ServicePairing::saveAndVerify() {
+  if (!isSafeConfigToken(account_) || !isSafeConfigToken(device_) || !isSafeConfigToken(token_)) return false;
+  char content[256]{};
+  const int n = std::snprintf(content, sizeof(content), "%s\n%s\n%s\n", account_, device_, token_);
+  if (n <= 0 || static_cast<size_t>(n) >= sizeof(content)) return false;
+
+  if (!Storage.ensureDirectoryExists("/WeReadSync")) {
+    wipeBuf(content, sizeof(content));
+    return false;
+  }
+  constexpr const char* kPartPath = "/WeReadSync/service.conf.part";
+  constexpr const char* kBakPath = "/WeReadSync/service.conf.bak";
+  if (Storage.exists(kPartPath)) Storage.remove(kPartPath);
+  if (Storage.exists(kBakPath)) Storage.remove(kBakPath);
+
+  bool written = false;
+  {
+    HalFile file;
+    written = Storage.openFileForWrite("WRSvc", kPartPath, file) &&
+              file.write(reinterpret_cast<const uint8_t*>(content), static_cast<size_t>(n)) == static_cast<size_t>(n);
+    if (written) file.flush();
+  }
+  wipeBuf(content, sizeof(content));
+  if (!written) {
+    if (Storage.exists(kPartPath)) Storage.remove(kPartPath);
+    return false;
+  }
+
+  const bool hadPrevious = Storage.exists(configPath);
+  if (hadPrevious && !Storage.rename(configPath, kBakPath)) {
+    Storage.remove(kPartPath);
+    return false;
+  }
+  if (!Storage.rename(kPartPath, configPath)) {
+    if (hadPrevious) Storage.rename(kBakPath, configPath);
+    Storage.remove(kPartPath);
+    return false;
+  }
+
+  ServiceClient verify;
+  if (!verify.connect(account_)) {
+    Storage.remove(configPath);
+    if (hadPrevious) Storage.rename(kBakPath, configPath);
+    return false;
+  }
+  if (hadPrevious) Storage.remove(kBakPath);
+  return true;
+}
 }  // namespace WeReadTime
 #endif

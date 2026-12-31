@@ -624,6 +624,8 @@ struct WeReadActivity : Activity {
  bool readingStatsReleased_=false, wifiSessionActive_=true; uint32_t lastCancelPollAt_=0;
  std::atomic<bool> downloadRenderPending_{false}, stageRenderPending_{false};
  struct { void reset() {} } operation_;
+ struct ServicePairingStub { void clear() {} };
+ struct { ServicePairingStub* operator->() { return nullptr; } void reset() {} explicit operator bool() const { return false; } } servicePairing_;
  struct { bool isOpen() { return false; } void close() {} } shelfFile_;
  struct TabInfo {}; std::vector<TabInfo> mainTabs_;
  MappedInputManager mappedInput;

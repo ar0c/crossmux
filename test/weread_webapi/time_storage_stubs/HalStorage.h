@@ -163,5 +163,9 @@ class StorageStub {
     fakeStorage::files.erase(oldPath);
     return true;
   }
+  bool remove(const char* p) {
+    const bool erased = fakeStorage::files.erase(p) > 0;
+    return erased;
+  }
 };
 inline StorageStub Storage;

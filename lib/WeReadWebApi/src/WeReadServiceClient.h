@@ -26,4 +26,31 @@ class ServiceClient {
   WeReadHttpClient::Session* session_ = nullptr;
   int timeoutMs_ = 15000;
 };
+
+class ServicePairing {
+ public:
+  enum class PollState : uint8_t { Waiting, Approved, Rejected, Expired, Error };
+  ServicePairing() = default;
+  ~ServicePairing();
+  ServicePairing(const ServicePairing&) = delete;
+  ServicePairing& operator=(const ServicePairing&) = delete;
+
+  bool start(const char* deviceName, const char* boardTag);
+  PollState poll();
+  bool saveAndVerify();
+
+  const char* verifyUrl() const { return verifyUrl_; }
+  const char* confirmCode() const { return confirmCode_; }
+  const char* account() const { return account_; }
+  void clear();
+
+ private:
+  char pairId_[40]{};
+  char claimSecret_[72]{};
+  char confirmCode_[12]{};
+  char verifyUrl_[128]{};
+  char account_[32]{};
+  char device_[32]{};
+  char token_[128]{};
+};
 }  // namespace WeReadTime

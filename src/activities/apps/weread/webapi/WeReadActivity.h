@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
+#include "WeReadServiceClient.h"
 #include "activities/Activity.h"
 #include "activities/apps/weread/WeReadBackend.h"
 #include "components/OptionPopup.h"
@@ -51,7 +53,11 @@ class WeReadActivity final : public Activity {
     LogoutCacheWarning,
     ClearingCache,
     CacheCleared,
-    CacheClearError
+    CacheClearError,
+    ServicePairStart,
+    ServicePairQr,
+    ServicePairDone,
+    ServicePairError
   };
   enum class MainTab : uint8_t { Shelf, Manage };
   enum class MainFocus : uint8_t { Tabs, Content };
@@ -124,6 +130,8 @@ class WeReadActivity final : public Activity {
   bool wifiSessionActive_ = false;
   bool wifiReleasePending_ = false;
   bool readingStatsReleased_ = false;
+  std::unique_ptr<WeReadTime::ServicePairing> servicePairing_;
+  unsigned long pairNextPollAt_ = 0;
   uint32_t lastCancelPollAt_ = 0;
   std::atomic<bool> downloadRenderPending_{false};
   std::atomic<bool> stageRenderPending_{false};
@@ -179,6 +187,10 @@ class WeReadActivity final : public Activity {
   void activateDisclaimerSelection();
   void promptClearCache();
   void performClearCache();
+  void promptPairService();
+  void startServicePairing();
+  void beginServicePairingSession();
+  void advanceServicePairing();
   void promptLogout();
   void performLogout();
   void handleDisclaimerInput();

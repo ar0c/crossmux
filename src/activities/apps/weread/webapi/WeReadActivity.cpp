@@ -24,6 +24,7 @@
 #include "ReadingStatsStore.h"
 #include "SilentRestart.h"
 #include "WeReadBrowseActivity.h"
+#include "WeReadTimeSync.h"
 #include "activities/apps/weread/WeReadTouchGeometry.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/ConfirmationActivity.h"
@@ -32,13 +33,14 @@
 #include "components/UIThemeTokens.h"
 #include "components/icons/cover.h"
 #include "fontIds.h"
+#include "network/FirmwareBoardTag.h"
 #include "util/QrUtils.h"
 
 namespace {
 
 static_assert(sizeof(WeReadClient::Operation) <= 8 * 1024, "WeRead workspace exceeds its fixed heap budget");
 
-enum class ManageAction : uint8_t { Refresh, ClearCache, Logout };
+enum class ManageAction : uint8_t { Refresh, PairService, ClearCache, Logout };
 
 struct ManageEntry {
   StrId title;
@@ -47,6 +49,7 @@ struct ManageEntry {
 
 constexpr ManageEntry kManageEntries[] = {
     {StrId::STR_WEREAD_MENU_REFRESH, ManageAction::Refresh},
+    {StrId::STR_WEREAD_MENU_PAIR_SERVICE, ManageAction::PairService},
     {StrId::STR_WEREAD_MENU_CLEAR_CACHE, ManageAction::ClearCache},
     {StrId::STR_WEREAD_MENU_LOGOUT, ManageAction::Logout},
 };
@@ -549,6 +552,10 @@ void WeReadActivity::enterApp() {
 }
 
 void WeReadActivity::onExit() {
+  if (servicePairing_) {
+    servicePairing_->clear();
+    servicePairing_.reset();
+  }
   operation_.reset();
   downloadRenderPending_.store(false);
   stageRenderPending_.store(false);
@@ -1568,6 +1575,143 @@ void WeReadActivity::promptClearCache() {
   });
 }
 
+void WeReadActivity::promptPairService() {
+  if (WeReadTimeSync::active()) {
+    state_.store(State::ServicePairError);
+    requestUpdate();
+    return;
+  }
+  if (WeReadTime::ServiceClient::configured()) {
+    auto confirmation = makeUniqueNoThrow<ConfirmationActivity>(
+        renderer, mappedInput, tr(STR_WEREAD_PAIR_OVERWRITE_CONFIRM), tr(STR_WEREAD_MENU_PAIR_SERVICE));
+    if (!confirmation) {
+      LOG_ERR("WR", "OOM: pair confirmation (%zu bytes)", sizeof(ConfirmationActivity));
+      return;
+    }
+    startActivityForResult(std::move(confirmation), [this](const ActivityResult& result) {
+      if (result.isCancelled) {
+        requestUpdate();
+        return;
+      }
+      startServicePairing();
+    });
+    return;
+  }
+  startServicePairing();
+}
+
+void WeReadActivity::startServicePairing() {
+  operation_.reset();
+  if (servicePairing_) {
+    servicePairing_->clear();
+    servicePairing_.reset();
+  }
+  // cppcheck-suppress knownConditionTrueFalse
+  if (!prepareNetworkMemory()) return;
+  wifiSessionActive_ = true;
+  if (WiFi.status() == WL_CONNECTED) {
+    beginServicePairingSession();
+    return;
+  }
+  auto wifi = makeUniqueNoThrow<WifiSelectionActivity>(renderer, mappedInput, true);
+  if (!wifi) {
+    LOG_ERR("WR", "OOM: Wi-Fi activity for pairing");
+    state_.store(State::ServicePairError);
+    requestUpdate();
+    return;
+  }
+  startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
+    wifiReleasePending_ = mappedInput.isPressed(MappedInputManager::Button::Back) ||
+                          mappedInput.isPressed(MappedInputManager::Button::Confirm) ||
+                          mappedInput.isPressed(MappedInputManager::Button::NavPrevious) ||
+                          mappedInput.isPressed(MappedInputManager::Button::NavNext);
+    if (!result.isCancelled && WiFi.status() == WL_CONNECTED) {
+      beginServicePairingSession();
+      return;
+    }
+    state_.store(State::Home);
+    requestUpdate();
+  });
+}
+
+void WeReadActivity::beginServicePairingSession() {
+  servicePairing_ = makeUniqueNoThrow<WeReadTime::ServicePairing>();
+  if (!servicePairing_) {
+    LOG_ERR("WR", "OOM: ServicePairing (%zu bytes)", sizeof(WeReadTime::ServicePairing));
+    state_.store(State::ServicePairError);
+    requestUpdate();
+    return;
+  }
+  state_.store(State::ServicePairStart);
+  requestUpdateAndWait();
+}
+
+void WeReadActivity::advanceServicePairing() {
+  const State state = state_.load();
+  if (!servicePairing_) {
+    state_.store(State::ServicePairError);
+    requestUpdate();
+    return;
+  }
+  if (state == State::ServicePairStart) {
+    char board[32]{};
+    char deviceName[64]{};
+    snprintf(board, sizeof(board), "%.*s", static_cast<int>(board_tag::boardNameLen()), board_tag::boardName());
+    snprintf(deviceName, sizeof(deviceName), "CrossMux %s", board[0] ? board : "Reader");
+    bool ok = false;
+    {
+      RenderLock renderBarrier(*this);
+      if (auto* fontCache = renderer.getFontCacheManager()) fontCache->clearCache();
+      ok = servicePairing_->start(deviceName, board);
+    }
+    if (!ok) {
+      servicePairing_->clear();
+      servicePairing_.reset();
+      state_.store(State::ServicePairError);
+      requestUpdate();
+      return;
+    }
+    pairNextPollAt_ = millis() + 2000UL;
+    state_.store(State::ServicePairQr);
+    requestUpdate();
+    return;
+  }
+  if (state == State::ServicePairQr) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      servicePairing_->clear();
+      servicePairing_.reset();
+      state_.store(State::Home);
+      requestUpdate();
+      return;
+    }
+    if (static_cast<long>(millis() - pairNextPollAt_) < 0) return;
+    WeReadTime::ServicePairing::PollState pollResult = WeReadTime::ServicePairing::PollState::Error;
+    bool saved = false;
+    {
+      RenderLock renderBarrier(*this);
+      if (auto* fontCache = renderer.getFontCacheManager()) fontCache->clearCache();
+      pollResult = servicePairing_->poll();
+      if (pollResult == WeReadTime::ServicePairing::PollState::Approved) {
+        saved = servicePairing_->saveAndVerify();
+      }
+    }
+    if (pollResult == WeReadTime::ServicePairing::PollState::Waiting) {
+      pairNextPollAt_ = millis() + 2000UL;
+      return;
+    }
+    servicePairing_->clear();
+    servicePairing_.reset();
+    if (pollResult == WeReadTime::ServicePairing::PollState::Approved && saved) {
+      WeReadStore::clearSession();
+      state_.store(State::ServicePairDone);
+      requestUpdate();
+      return;
+    }
+    state_.store(State::ServicePairError);
+    requestUpdate();
+  }
+}
+
 void WeReadActivity::performClearCache() {
   operation_.reset();
   if (shelfFile_.isOpen()) shelfFile_.close();
@@ -1639,6 +1783,9 @@ void WeReadActivity::handleManageInput() {
     switch (kManageEntries[manageSelected_].action) {
       case ManageAction::Refresh:
         showShelfRefreshPopup();
+        return;
+      case ManageAction::PairService:
+        promptPairService();
         return;
       case ManageAction::ClearCache:
         promptClearCache();
@@ -2032,6 +2179,30 @@ void WeReadActivity::loop() {
       }
       return;
     }
+    case State::ServicePairStart:
+    case State::ServicePairQr:
+      advanceServicePairing();
+      return;
+    case State::ServicePairDone: {
+      int x = 0;
+      int y = 0;
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) ||
+          mappedInput.wasReleased(MappedInputManager::Button::Back) || mappedInput.wasScreenTapped(x, y)) {
+        syncShelf();
+      }
+      return;
+    }
+    case State::ServicePairError: {
+      int x = 0;
+      int y = 0;
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(x, y)) {
+        startServicePairing();
+      } else if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+        state_.store(State::Home);
+        requestUpdate();
+      }
+      return;
+    }
     case State::ClearingCache:
       return;
     case State::LoginConfirmed:
@@ -2064,7 +2235,8 @@ void WeReadActivity::loop() {
 bool WeReadActivity::isBusy(const State state) {
   return state == State::Connecting || state == State::Qr || state == State::LoginConfirmed ||
          state == State::Syncing || state == State::DetailLoading || state == State::DetailCoverLoading ||
-         state == State::Downloading || state == State::Cancelling || state == State::ClearingCache;
+         state == State::Downloading || state == State::Cancelling || state == State::ClearingCache ||
+         state == State::ServicePairStart || state == State::ServicePairQr;
 }
 
 const char* WeReadActivity::errorMessage() const {
@@ -2498,6 +2670,12 @@ void WeReadActivity::render(RenderLock&&) {
     case State::CacheCleared:
     case State::CacheClearError:
       break;
+    case State::ServicePairStart:
+    case State::ServicePairQr:
+    case State::ServicePairDone:
+    case State::ServicePairError:
+      header = tr(STR_WEREAD_MENU_PAIR_SERVICE);
+      break;
   }
   const Rect safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
   GUI.drawHeader(renderer, Rect{safe.x, safe.y + metrics.topPadding, safe.width, metrics.headerHeight}, header);
@@ -2684,6 +2862,34 @@ void WeReadActivity::render(RenderLock&&) {
     case State::CacheClearError:
       GUI.drawPopup(renderer, tr(STR_CLEAR_CACHE_FAILED));
       break;
+    case State::ServicePairStart:
+      GUI.drawPopup(renderer, tr(STR_WEREAD_LOADING));
+      break;
+    case State::ServicePairQr: {
+      if (!servicePairing_ || !servicePairing_->verifyUrl()[0]) {
+        GUI.drawPopup(renderer, tr(STR_WEREAD_LOADING));
+        break;
+      }
+      const int lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
+      const int textGap = metrics.verticalSpacing;
+      const int qrLimit = content.height - textGap - lineHeight * 2;
+      const int qrSide = std::max(1, std::min(content.width * 4 / 5, qrLimit));
+      const int groupHeight = qrSide + textGap + lineHeight * 2;
+      const int qrY = content.y + std::max(0, (content.height - groupHeight) / 2);
+      QrUtils::drawQrCode(renderer, Rect{content.x + (content.width - qrSide) / 2, qrY, qrSide, qrSide},
+                          servicePairing_->verifyUrl());
+      renderer.drawCenteredText(UI_10_FONT_ID, qrY + qrSide + textGap, tr(STR_WEREAD_PAIR_SCAN_HINT));
+      char codeText[48];
+      snprintf(codeText, sizeof(codeText), tr(STR_WEREAD_PAIR_CODE_FMT), servicePairing_->confirmCode());
+      renderer.drawCenteredText(UI_10_FONT_ID, qrY + qrSide + textGap + lineHeight, codeText);
+      break;
+    }
+    case State::ServicePairDone:
+      GUI.drawPopup(renderer, tr(STR_WEREAD_PAIR_SUCCESS));
+      break;
+    case State::ServicePairError:
+      GUI.drawPopup(renderer, tr(STR_WEREAD_PAIR_FAILED));
+      break;
     case State::LoginConfirmed:
       GUI.drawPopup(renderer, tr(STR_WEREAD_LOGIN_CONFIRMED));
       break;
@@ -2756,11 +2962,18 @@ void WeReadActivity::render(RenderLock&&) {
       confirm = tr(STR_CONFIRM);
       break;
     case State::CacheClearError:
+    case State::ServicePairError:
       back = tr(STR_BACK);
       confirm = tr(STR_RETRY);
       break;
+    case State::ServicePairDone:
+      back = tr(STR_BACK);
+      confirm = tr(STR_CONFIRM);
+      break;
     case State::Connecting:
     case State::Qr:
+    case State::ServicePairStart:
+    case State::ServicePairQr:
     case State::Syncing:
     case State::DetailLoading:
     case State::Downloading:
