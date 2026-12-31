@@ -1,12 +1,13 @@
 # Supported device variants
 
-This fork maintains only Waveshare ePaper 3.97 firmware; the
-board tag in the image prevents installing a tagged image for the other board.
+This fork maintains Waveshare ePaper 3.97 and M5Stack Paper Mono firmware; the
+board tag in the image prevents installing a tagged image for the wrong board.
 The canonical release targets are in [`scripts/nightly_targets.py`](../../scripts/nightly_targets.py).
 
 | Device | Development build | Nightly build | Stable build | Board tag |
 |---|---|---|---|---|
 | Waveshare ePaper 3.97 | `pio run -e waveshare_epaper_397` | `pio run -e waveshare_epaper_397_nightly` | — | `waveshare_epaper_397` |
+| M5Stack Paper Mono | `pio run -e papermono` | `pio run -e papermono_nightly` | — | `papermono` |
 
 The desktop `simulator` environment is a development aid. It does not count as
 a hardware target or validate display waveforms, button wiring, or sleep power.

@@ -386,7 +386,7 @@ void FileBrowserActivity::promptDelete(const std::string& fullPath, const std::s
     showNotice(StrId::STR_FILE_OPERATION_FAILED);
   };
 
-  const std::string heading = tr(STR_DELETE) + std::string("? ");
+  const std::string heading = tr(STR_DELETE_ITEM_CONFIRM);
   if (!startActivityForResultWith<ConfirmationActivity>(std::move(handler), heading, cleanEntryName(entry))) {
     showNotice(StrId::STR_FILE_OPERATION_FAILED);
   }
@@ -709,9 +709,11 @@ void FileBrowserActivity::provideRow(void* ctx, const uint16_t index, fui::ListI
   }
   formatFileName(entry, self->rowNameBuf, sizeof(self->rowNameBuf));
   item.label = self->rowNameBuf;
-  formatFileExtension(entry, self->rowExtBuf, sizeof(self->rowExtBuf));
-  if (self->rowExtBuf[0] != '\0') {
-    item.value = self->rowExtBuf;
+  item.value = nullptr;
+  // Extension-only names must remain visible when the ordinary suffix column is hidden.
+  if (SETTINGS.showFileExtensions || self->rowNameBuf[strspn(self->rowNameBuf, " ")] == '\0') {
+    formatFileExtension(entry, self->rowExtBuf, sizeof(self->rowExtBuf));
+    if (self->rowExtBuf[0] != '\0') item.value = self->rowExtBuf;
   }
   item.icon = listIconFor(UITheme::getFileIcon(entry));
   item.actionValue = static_cast<int16_t>(index);

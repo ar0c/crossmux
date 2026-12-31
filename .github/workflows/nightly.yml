@@ -12,13 +12,14 @@ on:
         required: true
         type: string
       release_target:
-        description: 'Waveshare 3.97 Nightly target'
+        description: 'Nightly release target (auto releases all maintained targets)'
         required: true
         default: auto
         type: choice
         options:
           - auto
           - waveshare_epaper_397
+          - m5stack_paper_mono
       ci_run_id:
         description: 'Successful CI run for this exact commit (auto selects the latest)'
         required: false
@@ -40,6 +41,7 @@ jobs:
       build_id: ${{ steps.release.outputs.build_id }}
       build_tag: ${{ steps.release.outputs.build_tag }}
       target_args: ${{ steps.release.outputs.target_args }}
+      targets_json: ${{ steps.release.outputs.targets_json }}
     steps:
       - uses: actions/checkout@v6
       - id: release
@@ -52,12 +54,19 @@ jobs:
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "build_id=$build_id" >> "$GITHUB_OUTPUT"
           echo "build_tag=$build_id" >> "$GITHUB_OUTPUT"
-          target_args=(--only-target waveshare_epaper_397)
           case "${RELEASE_TARGET:-auto}" in
-            auto|waveshare_epaper_397) ;;
+            auto)
+              target_args=()
+              targets_json='["waveshare_epaper_397","m5stack_paper_mono"]'
+              ;;
+            waveshare_epaper_397|m5stack_paper_mono)
+              target_args=(--only-target "$RELEASE_TARGET")
+              targets_json="[\"${RELEASE_TARGET}\"]"
+              ;;
             *) echo "::error::Unsupported Nightly target: $RELEASE_TARGET"; exit 1 ;;
           esac
           echo "target_args=${target_args[*]}" >> "$GITHUB_OUTPUT"
+          echo "targets_json=$targets_json" >> "$GITHUB_OUTPUT"
 
   notes:
     needs: prepare
@@ -103,9 +112,13 @@ jobs:
 
   reuse_ci:
     needs: prepare
-    name: Reuse verified CI firmware
+    name: Reuse verified CI firmware (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: true
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.targets_json) }}
     permissions:
       contents: read
       actions: read
@@ -121,12 +134,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/promote_ci_firmware.py promote \
-            --run-id "${CI_RUN_ID:-auto}" --output dist/waveshare_epaper_397
-          (cd dist/waveshare_epaper_397 && sha256sum --check *-SHA256SUMS)
+            --target "${{ matrix.target }}" \
+            --run-id "${CI_RUN_ID:-auto}" --output "dist/${{ matrix.target }}"
+          (cd "dist/${{ matrix.target }}" && sha256sum --check *-SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: firmware-${{ needs.prepare.outputs.channel }}-waveshare_epaper_397
-          path: dist/waveshare_epaper_397
+          name: firmware-${{ needs.prepare.outputs.channel }}-${{ matrix.target }}
+          path: dist/${{ matrix.target }}
           if-no-files-found: error
           retention-days: 14
 
@@ -175,13 +189,17 @@ jobs:
           BUILD_TAG: ${{ needs.prepare.outputs.build_tag }}
         run: |
           scope_args=(${{ needs.prepare.outputs.target_args }})
+          previous_args=()
+          if [ "${#scope_args[@]}" -gt 0 ] && [ -f previous/global/release-index.json ]; then
+            previous_args=(--previous-index previous/global/release-index.json)
+          fi
           notes_args=()
           [ ! -f notes/ota-notes.md ] || notes_args+=(--release-notes notes/ota-notes.md)
           python3 scripts/build_nightly_index.py \
             --channel "$CHANNEL" --manifests artifacts --region global \
             --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${BUILD_TAG}/" \
             --updated-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --build-id "$BUILD_ID" \
-            --output release-index.json "${notes_args[@]}" "${scope_args[@]}"
+            --output release-index.json "${notes_args[@]}" "${scope_args[@]}" "${previous_args[@]}"
       - name: Publish immutable GitHub build
         env:
           GH_TOKEN: ${{ github.token }}

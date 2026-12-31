@@ -62,6 +62,7 @@ jobs:
 
             const builds = [
               { name: 'crossmux-ar0c-waveshare-epaper-397-firmware.bin', device: 'Waveshare 3.97' },
+              { name: 'crossmux-ar0c-papermono-firmware.bin', device: 'M5Stack Paper Mono' },
             ];
             const { data: artifactResponse } =
               await github.rest.actions.listWorkflowRunArtifacts({

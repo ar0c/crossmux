@@ -25,6 +25,7 @@ class TtfEpdFont;
 #include <vector>
 
 #include "Bitmap.h"
+#include "FontVariantProvider.h"
 
 namespace glyphBitmap {
 struct Frame;
@@ -37,6 +38,79 @@ enum Color : uint8_t { Clear = 0x00, White = 0x01, LightGray = 0x05, DarkGray = 
 class GfxRenderer {
  public:
   enum RenderMode { BW, GRAYSCALE_LSB, GRAYSCALE_MSB };
+  enum class DitherMode { Replace, PreserveInk };
+
+  // Fixed 3:2 transform used by the proportional UI. Scale both rect edges so
+  // adjacent controls and their hit targets share the same rounded boundary.
+  static constexpr int scaledUiEdge(int value) { return (3 * value + (value < 0 ? -1 : 1)) / 2; }
+  static constexpr int scaledUiLength(int pixels) { return (2 * pixels + (pixels < 0 ? -1 : 1)) / 3; }
+  static constexpr int scaledUiHit(int pixel) { return 2 * pixel / 3; }
+
+  enum class PixelSpace { Native, Theme };
+
+  // Reader contents can use physical pixels while the other task builds UI
+  // geometry. The override only changes coordinates on the calling task.
+  class PixelScope {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+    const GfxRenderer* previous_;
+#endif
+
+   public:
+    explicit PixelScope(const GfxRenderer& renderer, PixelSpace space = PixelSpace::Native) {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+      previous_ = nativePixels_;
+      nativePixels_ = space == PixelSpace::Native ? &renderer : nullptr;
+#else
+      (void)renderer;
+      (void)space;
+#endif
+    }
+    ~PixelScope() {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+      nativePixels_ = previous_;
+#endif
+    }
+    PixelScope(const PixelScope&) = delete;
+    PixelScope& operator=(const PixelScope&) = delete;
+  };
+
+  void setProportionalUi(bool scaled) {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+    proportionalUi_.store(scaled, std::memory_order_relaxed);
+#else
+    (void)scaled;
+#endif
+  }
+  void setProportionalUiFonts(int compactFont, std::array<int, 3> largeFonts) {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+    compactUiFont_ = compactFont;
+    largeUiFonts_ = largeFonts;
+#else
+    (void)compactFont;
+    (void)largeFonts;
+#endif
+  }
+  bool usesProportionalUi() const {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+    return proportionalUi_.load(std::memory_order_relaxed);
+#else
+    return false;
+#endif
+  }
+  bool isScalingUi() const {
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+    return nativePixels_ != this && usesProportionalUi();
+#else
+    return false;
+#endif
+  }
+  int toNativeUiLength(int value) const { return usesProportionalUi() ? scaledUiEdge(value) : value; }
+  int bitmapUiWidth(const Bitmap& bitmap) const {
+    return isScalingUi() ? scaledUiLength(bitmap.getWidth()) : bitmap.getWidth();
+  }
+  int bitmapUiHeight(const Bitmap& bitmap) const {
+    return isScalingUi() ? scaledUiLength(bitmap.getHeight()) : bitmap.getHeight();
+  }
 
   struct TwoBitPixel {
     bool draw;
@@ -65,6 +139,24 @@ class GfxRenderer {
   };
 
  private:
+#if defined(CROSSMUX_UI_PROFILE_HIGH_DPI)
+  std::atomic<bool> proportionalUi_{false};
+  int compactUiFont_ = 0;
+  std::array<int, 3> largeUiFonts_{};
+  static thread_local const GfxRenderer* nativePixels_;
+#endif
+
+  int uiGlyphScale(int fontId) const;
+
+  static void scaleUiRect(int& x, int& y, int& w, int& h) {
+    const int right = scaledUiEdge(x + w);
+    const int bottom = scaledUiEdge(y + h);
+    x = scaledUiEdge(x);
+    y = scaledUiEdge(y);
+    w = right - x;
+    h = bottom - y;
+  }
+
   static constexpr size_t BW_BUFFER_CHUNK_SIZE = 8000;  // 8KB chunks to allow for non-contiguous memory
   static constexpr uint8_t MAX_SYNTHETIC_BOLD_PIXELS = 3;
 
@@ -72,6 +164,7 @@ class GfxRenderer {
   mutable uint8_t* grayscale16Buffer = nullptr;
   RenderMode renderMode;
   mutable bool absoluteGrayPlanes = false;
+  bool ditherImagesInBw = false;
   Orientation orientation;
   // The loop updates this flag while the render task reads refresh policy.
   std::atomic<bool> fadingFix;
@@ -104,6 +197,9 @@ class GfxRenderer {
   // as before, concentrated in a single pointer instead of four fields.
   mutable FontCacheManager* fontCacheManager_ = nullptr;
 
+  // Consume the shared one-shot override for grayscale entry points too.
+  HalDisplay::RefreshMode applyPromotedRefresh(HalDisplay::RefreshMode refreshMode) const;
+
   // Tiled grayscale strip target. When active, drawPixel()/clearScreen()
   // operate on a caller-owned scratch holding one horizontal band of physical
   // rows [_stripY0, _stripY0 + _stripRows) (panelWidthBytes wide) instead of
@@ -129,6 +225,7 @@ class GfxRenderer {
   // looks a family up -- glyph coverage, metrics, preloading -- must go through this,
   // or a rebound id is laid out with the built-in face and drawn in the SD one.
   int resolveFontFamilyId(int fontId) const;
+  FontVariantProvider fontVariantProvider_;
 
   // Resolve a missing-glyph fallback; the high-density profile checks whole-run coverage.
   int resolveTextFontId(int fontId, const char* text, EpdFontFamily::Style style) const;
@@ -146,7 +243,7 @@ class GfxRenderer {
   // physical row with head-mask / middle memset / tail-mask byte writes — no
   // per-pixel rotation, no per-pixel RMW.
   template <Color color>
-  void fillRectImpl(int x, int y, int width, int height) const;
+  void fillRectImpl(int x, int y, int width, int height, DitherMode mode = DitherMode::Replace) const;
 
  public:
   explicit GfxRenderer(HalDisplay& halDisplay)
@@ -231,6 +328,17 @@ class GfxRenderer {
   // every other target behaves exactly as before.
   void setPreferredFont(int fontId, int preferredFontId) { preferredFontMap_[fontId] = preferredFontId; }
   void clearPreferredFonts() { preferredFontMap_.clear(); }
+
+  void setFontVariantProvider(const FontVariantProvider& provider) { fontVariantProvider_ = provider; }
+  int resolveFontVariant(const int fontId, const float scale) const {
+    return fontVariantProvider_.resolveFont(fontId, scale);
+  }
+  // True when fontId is registered, loading it through the variant provider if needed.
+  bool ensureFontLoaded(const int fontId) const {
+    if (fontMap.count(fontId) != 0) return true;
+    return fontVariantProvider_.load && fontVariantProvider_.load(fontVariantProvider_.ctx, fontId) &&
+           fontMap.count(fontId) != 0;
+  }
   // Ensure SD card font glyph data is loaded for the given text. Called from layout code
   // (which holds a const GfxRenderer&) before measuring word widths. Safe to call on non-SD fonts (no-op).
   // styleMask: bitmask of styles to prepare (bit 0=regular, 1=bold, 2=italic, 3=bold-italic).
@@ -239,7 +347,8 @@ class GfxRenderer {
   // consecutive NUL-terminated words (WordStore chunks), so a whole paragraph
   // is scanned without materializing per-word strings.
   void ensureSdCardFontReady(int fontId, const char* const* segments, const size_t* segmentLens, size_t segmentCount,
-                             bool includeSpace, bool includeHyphen, uint8_t styleMask = 0x0F) const;
+                             bool includeSpace, bool includeHyphen, uint8_t styleMask = 0x0F,
+                             bool includeSmallCaps = false) const;
 
   // Orientation control (affects logical width/height and coordinate transforms)
   void setOrientation(const Orientation o) { orientation = o; }
@@ -261,7 +370,7 @@ class GfxRenderer {
   }
   void clearNextRefreshOverride() const { nextRefreshOverridePending = false; }
   void requestNextFullRefresh() const { requestNextRefresh(HalDisplay::FULL_REFRESH); }
-  // One-shot: the next displayBuffer()/displayBufferAsync() call uses `mode`
+  // One-shot: the next displayBuffer()/displayBufferAsync()/displayGrayscaleBase() call uses `mode`
   // instead of what its caller asked for, then the override clears itself.
   // Lets a closing overlay (the control center's refresh tile) hand a
   // ghost-cleanup waveform to the repaint of whatever screen is underneath,
@@ -329,17 +438,21 @@ class GfxRenderer {
   void clearClipRect() const { setClipRect(0, 0, 32767, 32767); }
 
   // RAII guard for setClipRect()/clearClipRect(). Restores the clip on scope
-  // exit (including early returns), so a forgotten clear can never silently
-  // clip a later frame or activity. Non-nesting: it clears on destruction
-  // rather than restoring a previous rect (sufficient for the flat use here).
+  // exit (including early returns). Keep the saved edges in panel pixels so
+  // restoring across a coordinate-space override cannot scale them twice.
   struct ClipScope {
     const GfxRenderer& renderer;
     const std::array<int, 4> previous;
     ClipScope(const GfxRenderer& r, const int x, const int y, const int width, const int height)
-        : renderer(r), previous(r.getClipRect()) {
+        : renderer(r), previous{r.clipLeft_, r.clipTop_, r.clipRight_, r.clipBottom_} {
       renderer.setClipRect(x, y, width, height);
     }
-    ~ClipScope() { renderer.setClipRect(previous[0], previous[1], previous[2], previous[3]); }
+    ~ClipScope() {
+      renderer.clipLeft_ = previous[0];
+      renderer.clipTop_ = previous[1];
+      renderer.clipRight_ = previous[2];
+      renderer.clipBottom_ = previous[3];
+    }
     ClipScope(const ClipScope&) = delete;
     ClipScope& operator=(const ClipScope&) = delete;
   };
@@ -347,9 +460,14 @@ class GfxRenderer {
   // Drawing
   // UI drawing clip in logical coordinates; independent of panel orientation.
   std::array<int, 4> getClipRect() const {
+    if (isScalingUi()) {
+      const int left = scaledUiLength(clipLeft_), top = scaledUiLength(clipTop_);
+      return {left, top, scaledUiLength(clipRight_) - left, scaledUiLength(clipBottom_) - top};
+    }
     return {clipLeft_, clipTop_, clipRight_ - clipLeft_, clipBottom_ - clipTop_};
   }
   void setClipRect(int x, int y, int width, int height) const {
+    if (isScalingUi()) scaleUiRect(x, y, width, height);
     clipLeft_ = x;
     clipTop_ = y;
     clipRight_ = x + width;
@@ -369,7 +487,8 @@ class GfxRenderer {
                        bool roundTopRight, bool roundBottomLeft, bool roundBottomRight, bool state) const;
   void maskRoundedRectOutsideCorners(int x, int y, int width, int height, int radius, Color color = Color::White) const;
   void fillRect(int x, int y, int width, int height, bool state = true) const;
-  void fillRectDither(int x, int y, int width, int height, Color color) const;
+  // PreserveInk adds the pattern's black pixels without clearing existing ink.
+  void fillRectDither(int x, int y, int width, int height, Color color, DitherMode mode = DitherMode::Replace) const;
   void fillRoundedRect(int x, int y, int width, int height, int cornerRadius, Color color) const;
   void fillRoundedRect(int x, int y, int width, int height, int cornerRadius, bool roundTopLeft, bool roundTopRight,
                        bool roundBottomLeft, bool roundBottomRight, Color color) const;
@@ -420,6 +539,13 @@ class GfxRenderer {
   void drawText(int fontId, int x, int y, const char* text, bool black = true,
                 EpdFontFamily::Style style = EpdFontFamily::REGULAR,
                 BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO, int8_t tracking = 0) const;
+  // Draws one glyph at scale256/256 of its size with its baseline at baselineY (drop caps).
+  // Outlines are bilinearly resampled from the font bitmap, so no larger font is loaded.
+  // Returns the scaled advance in pixels.
+  int drawScaledCodepoint(int fontId, uint32_t cp, EpdFontFamily::Style style, int x, int baselineY,
+                          int scale256) const;
+  // Unscaled metrics for laying out drawScaledCodepoint: advance (12.4 fixed point) and top bearing.
+  bool getCodepointMetrics(int fontId, uint32_t cp, EpdFontFamily::Style style, int32_t& advanceFP, int& top) const;
   int getSpaceWidth(int fontId, EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   /// Returns the total inter-word advance: fp4::toPixel(spaceAdvance + kern(leftCp,' ') + kern(' ',rightCp)).
   /// Using a single snap avoids the +/-1 px rounding error that arises when space advance and kern are
@@ -430,8 +556,12 @@ class GfxRenderer {
   int getTextAdvanceX(int fontId, const char* text, EpdFontFamily::Style style, int8_t tracking = 0,
                       BidiUtils::BidiBaseDir baseDir = BidiUtils::BidiBaseDir::AUTO,
                       TextMeasureMode mode = TextMeasureMode::Layout) const;
+  // [top, height] of ASCII ink relative to the line origin, in the active pixel space.
+  std::array<int, 2> getAsciiTextInkY(int fontId, const char* text,
+                                      EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
   int getFontAscenderSize(int fontId) const;
   int getLineHeight(int fontId) const;
+  // Explicit line spacing scales font size; the one-argument form returns font metrics.
   int getLineHeight(int fontId, float compression) const;
   std::string truncatedText(int fontId, const char* text, int maxWidth,
                             EpdFontFamily::Style style = EpdFontFamily::REGULAR) const;
@@ -468,6 +598,11 @@ class GfxRenderer {
   void displayGrayBuffer(bool turnOffScreen = false) const;
   // Active input encoding, used when drawing monochrome overlays into planes.
   bool grayPlanesAreAbsolute() const { return absoluteGrayPlanes; }
+  // B/W pass: draw 2-bit image pixels as a 2x2 ordered dither instead of
+  // "any ink is black". Only for pages that get no image grayscale pass,
+  // because overlay gray planes expect every gray pixel black in the base.
+  void setDitherImagesInBw(bool enabled) { ditherImagesInBw = enabled; }
+  bool imagesDitheredInBw() const { return ditherImagesInBw; }
 
   // Tiled grayscale (X4): stream one band of a plane straight to controller RAM
   // from `scratch` (panelWidthBytes * numRows, physical rows [yStart, yStart+

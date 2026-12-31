@@ -10,8 +10,8 @@ constexpr ThemeMetrics values = {.batteryWidth = 16,
                                  .batteryHeight = 12,
                                  // Shared anchor for every header band, including the cover-grid
                                  // home's status band; roomy enough that the strip clears the edge.
-                                 .topPadding = 10,
-                                 .batteryBarHeight = 20,
+                                 .topPadding = HeaderStatusMetrics::topPadding,
+                                 .batteryBarHeight = HeaderStatusMetrics::baseStripHeight,
                                  .headerHeight = 84,
                                  .verticalSpacing = 16,
                                  .previewPadding = 12,
@@ -89,6 +89,10 @@ class LyraTheme : public BaseTheme {
  public:
   // Component drawing methods
   void fillBatteryIcon(const GfxRenderer& renderer, Rect rect, uint16_t percentage) const override;
+#ifdef CROSSMUX_UI_PROFILE_HIGH_DPI
+  void drawBatteryGlyph(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, uint16_t percentage,
+                        bool charging) const override;
+#endif
   void drawSubHeader(const GfxRenderer& renderer, Rect rect, const char* label,
                      const char* rightLabel = nullptr) const override;
   void drawTabBar(const GfxRenderer& renderer, Rect rect, const std::vector<TabInfo>& tabs,

@@ -123,13 +123,17 @@ class HalGPIO {
   unsigned long getHeldTime() const;
   unsigned long getPowerButtonHeldTime() const;
   // True when any button contact is closed right now, read straight from the
-  // hardware (ADC ladder off its idle rail, or the power GPIO asserted), without
-  // going through the debounced state. Cheap enough to call every few ms.
+  // hardware (ADC ladder off its idle rail, the power GPIO asserted, or the T5S3
+  // expander key, one I2C read), without going through the debounced state.
+  // Cheap enough to call every few ms.
   bool rawInputActive();
   bool hasTouch() const;
   // Capacitive Home key reported by the touch controller (X4 Pro). The tap
   // event fires on release and excludes a long hold.
   bool hasHomeKey() const;
+  // Two-position slide switch (Picco). Debounced position and its change edge.
+  bool hasToggleSwitch() const;
+  bool isToggleSwitchOn() const;
   bool wasHomeKeyPressed() const;
   bool wasHomeKeyTapped() const;
   bool wasHomeKeyLongPressed() const;
@@ -156,6 +160,10 @@ class HalGPIO {
   unsigned long lastTouchHeldMs() const;
   bool wasSwipe(float& nxStart, float& nyStart, float& nxEnd, float& nyEnd) const;
   bool wasTouchActivity() const;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  void discardBufferedTouch() { inputMgr.discardBufferedTouch(); }
+  uint32_t touchFrameTime() const { return inputMgr.touchFrameTime(); }
+#endif
   // Drop the one-shot touch tap/release edge events. Call on activity
   // transitions so the incoming activity does not re-read a tap the outgoing
   // one consumed (InputManager clears these in update(), but a pushActivity

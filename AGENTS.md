@@ -2,11 +2,11 @@
 
 Project: CrossMux, a community fork of CrossPoint Reader for ESP32 e-ink devices.
 Mission: Keep reading fast and reliable while supporting lightweight apps, reading analytics, standby faces, and on-demand services within the hardware budget.
-Reader targets: Waveshare ePaper 3.97 only. The companion StickS3 remote is an independent subproject at [`remotes/sticks3/`](remotes/sticks3/README.md), outside the reader OTA matrix. See [`scripts/nightly_targets.py`](scripts/nightly_targets.py).
+Reader targets: Waveshare ePaper 3.97 and M5Stack Paper Mono. The companion StickS3 remote is an independent subproject at [`remotes/sticks3/`](remotes/sticks3/README.md), outside the reader OTA matrix. See [`scripts/nightly_targets.py`](scripts/nightly_targets.py).
 
 **Personal release authorization (2026-10-02):** The owner permits direct releases of this fork and its `ar0c/weread-sync` companion through their existing GitHub/OTA and personal K3s/Helm paths after relevant local validation, without repeated per-release confirmation. This project-specific authorization supersedes the generic GitLab `ship` master/tag release flow for these two projects only. Follow the scope and verification rules in [firmware-release.md](docs/engineering/firmware-release.md).
 
-**Project device scope:** Only Waveshare ePaper 3.97 reader firmware is maintained, built, packaged and published through the reader release matrix. The companion StickS3 BLE remote is maintained and built independently under `remotes/sticks3/`; it is not a reader or OTA target. Its existing Nightly channel remains. X4 Pro artifacts are retired; preserve shared HAL, original worktrees, historical backups and published content. The canonical matrix is [`scripts/nightly_targets.py`](scripts/nightly_targets.py). Embedded hyphenation dictionaries are English-only; Chinese uses CJK line breaking. Font glyphs and all UI translations remain unchanged.
+**Project device scope:** Waveshare ePaper 3.97 and M5Stack Paper Mono reader firmware are maintained, built, packaged and published through the reader release matrix. The companion StickS3 BLE remote is maintained and built independently under `remotes/sticks3/`; it is not a reader or OTA target. Its existing Nightly channel remains. X4 Pro artifacts are retired; preserve shared HAL, original worktrees, historical backups and published content. The canonical matrix is [`scripts/nightly_targets.py`](scripts/nightly_targets.py). Embedded hyphenation dictionaries are English-only; Chinese uses CJK line breaking. Font glyphs and all UI translations remain unchanged.
 
 > **This file is a map, not a manual.** It holds the identity, the
 > non-negotiable invariants, and a quick reference — then points to the deep

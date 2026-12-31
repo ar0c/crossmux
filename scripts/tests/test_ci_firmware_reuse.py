@@ -118,6 +118,34 @@ class FirmwareReuseTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             promotion.promote(api, self.root, REPO, REF, destination, '123')
 
+    def test_papermono_package_seals_and_promotes_with_explicit_target(self):
+        target = 'm5stack_paper_mono'
+        version = '1.6.5-aaaaaaa-pmono-rc'
+        build = self.root / '.pio/build/papermono_nightly'
+        build.mkdir(parents=True)
+        image = bytearray(24)
+        image[0], image[12] = 0xE9, 9
+        image.extend(b'CROSSPOINT-BOARD-V1:papermono;\0' + version.encode() + b'\0')
+        (build / 'firmware.bin').write_bytes(image)
+        (build / 'bootloader.bin').write_bytes(b'bootloader')
+        (build / 'partitions.bin').write_bytes(b'partition table')
+        boot = self.root / 'boot_app0.bin'
+        pm_out = self.root / 'package-papermono'
+        with mock.patch.object(packager, 'find_boot_app0', return_value=boot):
+            packager.package_target(self.root, target, 'nightly', pm_out)
+        package.seal(self.root, pm_out, REPO, REF, 123, 1, target=target)
+        archive_path = self.root / 'package-papermono.zip'
+        with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for source in pm_out.iterdir():
+                archive.write(source, source.name)
+        api = FakeAPI(archive_path)
+        api.artifact['name'] = promotion.artifact_name(1, target=target)
+        destination = self.root / 'promoted-papermono'
+        result = promotion.promote(api, self.root, REPO, REF, destination, target=target)
+        self.assertEqual(result['targetId'], target)
+        self.assertEqual(result['version'], version)
+        self.assertTrue((destination / 'papermono-ci-provenance.json').is_file())
+
     def test_rejects_tampered_or_incomplete_packages(self):
         mutations = [
             lambda: (self.out / 'unexpected.bin').write_bytes(b'extra'),

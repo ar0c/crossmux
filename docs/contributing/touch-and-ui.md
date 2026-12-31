@@ -172,12 +172,13 @@ As with all input: never call the SDK `InputManager` or read GPIO directly. The 
 
 ## Historical device-port examples
 
-The maintained firmware environments in `platformio.ini` are Waveshare-only.
-The following M5Paper/LilyGo snippets are historical porting references, not
-configured or accepted firmware targets. Adding a new maintained board is a
-separate scope decision; do not assume an SDK profile makes it a release target.
-Personal experiments belong in **`platformio.local.ini`**, which is gitignored
-and merged over the committed configuration.
+The maintained firmware environments in `platformio.ini` are `waveshare_epaper_397`
+and `papermono`. The Nightly/OTA registry lives in
+[`nightly_targets.py`](../../scripts/nightly_targets.py). Additional
+[SDK profiles](../../freeink-sdk/libs/hardware/BoardConfig/include/BoardConfig.h)
+do not establish CrossMux product support. Personal experiments belong in
+**`platformio.local.ini`**, which is gitignored and merged over the committed
+configuration.
 
 All committed device environments extend the repository's `[base]`, so they
 build against the pinned `freeink-sdk` submodule with the normal dependencies

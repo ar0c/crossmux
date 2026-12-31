@@ -72,7 +72,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.analysis == 'true'
     timeout-minutes: 20
-    runs-on: ubuntu-latest
+    # PlatformIO's bundled checker requires libpcre3, absent from Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - name: Isolate PlatformIO toolchains
         run: echo "PLATFORMIO_CORE_DIR=$RUNNER_TEMP/.platformio-$GITHUB_RUN_ID-$GITHUB_JOB" >> "$GITHUB_ENV"
@@ -101,13 +102,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PLATFORMIO_CORE_DIR }}/.cache
-          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini', 'scripts/patch_pioarduino_cache.py') }}
           restore-keys: pio-cache-${{ runner.os }}-
 
       - name: Install cppcheck runtime dependency
         run: |
+          # pioarduino's checker requires libpcre.so.3; verify a pinned archive if apt lacks it.
           sudo apt-get update
-          sudo apt-get install -y libpcre3
+          if ! sudo apt-get install -y --no-install-recommends libpcre3; then
+            pcre_tmp=$(mktemp -d "${RUNNER_TEMP:?}/crossmux-pcre.XXXXXX")
+            trap 'rm -rf -- "$pcre_tmp"' EXIT
+            pcre_pkg="libpcre3_8.39-13ubuntu0.22.04.1_amd64.deb"
+            pcre_sha="0d1eb051047eb0c637c893f618f45e1d419863bfa3bc821897ee05ad418ba22e"
+            wget -q -O "$pcre_tmp/$pcre_pkg" "https://security.ubuntu.com/ubuntu/pool/main/p/pcre3/$pcre_pkg"
+            printf '%s  %s\n' "$pcre_sha" "$pcre_tmp/$pcre_pkg" | sha256sum -c -
+            sudo dpkg -i "$pcre_tmp/$pcre_pkg"
+          fi
 
       - name: Run cppcheck
         run: pio check --fail-on-defect low --fail-on-defect medium --fail-on-defect high
@@ -151,7 +161,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.PLATFORMIO_CORE_DIR }}/.cache
-          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini', 'scripts/patch_pioarduino_cache.py') }}
           restore-keys: pio-cache-${{ runner.os }}-
 
       - name: Build Waveshare 3.97 firmware
@@ -202,6 +212,100 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: waveshare-build-log
+          path: pio.log
+          if-no-files-found: ignore
+
+  build-papermono:
+    name: Build PaperMono
+    needs: [changes, select_runner, clang-format, cppcheck, unit-tests]
+    if: needs.changes.outputs.firmware == 'true'
+    timeout-minutes: 45
+    runs-on: ${{ fromJSON(needs.select_runner.outputs['runs-on']) }}
+    steps:
+      - name: Isolate PlatformIO toolchains
+        run: echo "PLATFORMIO_CORE_DIR=$RUNNER_TEMP/.platformio-$GITHUB_RUN_ID-$GITHUB_JOB" >> "$GITHUB_ENV"
+
+      - name: Use runner temporary directory
+        # Avoid the self-hosted runner's shared /tmp tmpfs.
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: false
+
+      - name: Install PlatformIO Core
+        run: uv pip install --system -U pioarduino==6.2.0
+
+      - name: Prepare platform tools
+        run: python scripts/patch_pioarduino_cache.py --prepare-platform
+
+      - name: Cache PlatformIO packages
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLATFORMIO_CORE_DIR }}/.cache
+          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini', 'scripts/patch_pioarduino_cache.py') }}
+          restore-keys: pio-cache-${{ runner.os }}-
+
+      - name: Build PaperMono firmware
+        run: |
+          set -euo pipefail
+          export CROSSPOINT_RC_HASH="${GITHUB_SHA::7}"
+          export CROSSPOINT_BUILD_KIND=rc
+          pio run -e papermono_nightly | tee pio.log
+
+      - name: Verify PaperMono hardware package
+        run: |
+          set -euo pipefail
+          python3 scripts/package_nightly_target.py m5stack_paper_mono --channel nightly
+          (cd dist/nightly/m5stack_paper_mono && sha256sum --check *-SHA256SUMS)
+
+      - name: Seal complete CI firmware package
+        run: |
+          python3 scripts/promote_ci_firmware.py seal \
+            --target m5stack_paper_mono \
+            --package dist/nightly/m5stack_paper_mono
+
+      - name: Upload reusable CI firmware package
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware-nightly-m5stack_paper_mono-ci-${{ github.run_attempt }}
+          path: dist/nightly/m5stack_paper_mono/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Extract firmware stats
+        run: |
+          set -euo pipefail
+          {
+            echo "## PaperMono firmware build stats"
+            echo '```text'
+            grep -E '^Processing |RAM:\s|Flash:\s' pio.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PaperMono firmware artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossmux-ar0c-papermono-firmware.bin
+          path: .pio/build/papermono_nightly/firmware.bin
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: papermono-build-log
           path: pio.log
           if-no-files-found: ignore
 
@@ -279,7 +383,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev libssl-dev libsdl2-dev
+          sudo apt-get install -y cmake ninja-build zlib1g-dev libcurl4-openssl-dev libssl-dev libsdl2-dev
 
       - name: Cache googletest source
         uses: actions/cache@v4
@@ -308,7 +412,7 @@ jobs:
   # Keep this required check running even when documentation skips builds.
   test-status:
     name: Test Status
-    needs: [changes, clang-format, cppcheck, unit-tests, select_runner, build-default, build-simulator]
+    needs: [changes, clang-format, cppcheck, unit-tests, select_runner, build-default, build-papermono, build-simulator]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

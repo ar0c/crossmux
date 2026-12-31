@@ -46,33 +46,35 @@ class ForkIdentityTest(unittest.TestCase):
             def Object(self, node):
                 return self, node
 
-        env = Env(PIOENV='waveshare_epaper_397', PROJECT_DIR=str(root))
-        module['inject_version'](env)
-        base_version = module['get_base_version'](str(root))
-        short_sha = module['get_git_short_sha'](str(root))
-        class VersionNode:
-            def srcnode(self):
-                return self
+        for pioenv, slug in [('waveshare_epaper_397', 'ws397'), ('papermono', 'pmono')]:
+            with self.subTest(pioenv=pioenv):
+                env = Env(PIOENV=pioenv, PROJECT_DIR=str(root))
+                module['inject_version'](env)
+                base_version = module['get_base_version'](str(root))
+                short_sha = module['get_git_short_sha'](str(root))
+                class VersionNode:
+                    def srcnode(self):
+                        return self
 
-            def get_contents(self):
-                return b'CROSSPOINT_VERSION'
+                    def get_contents(self):
+                        return b'CROSSPOINT_VERSION'
 
-        version_env, _ = env.middleware(env, VersionNode())
-        self.assertNotIn('CPPDEFINES', env)
-        self.assertIn(f'{base_version}-{short_sha[:7]}-ws397-dev', version_env['CPPDEFINES'][0][1])
-        with tempfile.TemporaryDirectory() as directory:
-            image = Path(directory) / 'firmware.bin'
-            image.write_bytes(b'test image bytes')
+                version_env, _ = env.middleware(env, VersionNode())
+                self.assertNotIn('CPPDEFINES', env)
+                self.assertIn(f'{base_version}-{short_sha[:7]}-{slug}-dev', version_env['CPPDEFINES'][0][1])
+                with tempfile.TemporaryDirectory() as directory:
+                    image = Path(directory) / 'firmware.bin'
+                    image.write_bytes(b'test image bytes')
 
-            class Node:
-                def get_abspath(self):
-                    return str(image)
+                    class Node:
+                        def get_abspath(self):
+                            return str(image)
 
-            env.action([Node()], [], env)
-            filename = module['dev_artifact_name'](base_version, 'waveshare_epaper_397',
-                                                   short_sha, image)
-            self.assertTrue(filename.startswith(f'crossmux-ar0c-{base_version}-waveshare-epaper-397-'))
-            self.assertEqual((image.parent / filename).read_bytes(), image.read_bytes())
+                    env.action([Node()], [], env)
+                    filename = module['dev_artifact_name'](base_version, pioenv, short_sha, image)
+                    device = pioenv.replace('_', '-')
+                    self.assertTrue(filename.startswith(f'crossmux-ar0c-{base_version}-{device}-'))
+                    self.assertEqual((image.parent / filename).read_bytes(), image.read_bytes())
 
     def test_unsafe_or_untraceable_versions_are_rejected(self):
         module = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'git_branch.py'))

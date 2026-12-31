@@ -19,7 +19,8 @@ struct PageLink {
   int16_t width = 0;
   int16_t height = 0;
 
-  PageLink() { href[0] = '\0'; }
+  // Zero the whole buffer: Page::serialize writes all of href, not just the string.
+  PageLink() : href{} {}
 
   bool contains(const int pageX, const int pageY, const int slop, const int minWidth) const {
     const int horizontalSlop = std::max(slop, (minWidth - width) / 2);
@@ -98,6 +99,13 @@ class PageLinkList {
   size_t size() const { return size_; }
   bool empty() const { return size_ == 0; }
   bool allocationFailed() const { return allocationFailed_; }
+  PageLink* erase(const PageLink* entry) {
+    const size_t index = static_cast<size_t>(entry - entries_.get());
+    if (index >= size_) return end();
+    for (size_t i = index + 1; i < size_; ++i) entries_[i - 1] = entries_[i];
+    --size_;
+    return entries_.get() + index;
+  }
   PageLink* begin() { return entries_.get(); }
   const PageLink* begin() const { return entries_.get(); }
   PageLink* end() { return entries_ ? &entries_[size_] : nullptr; }

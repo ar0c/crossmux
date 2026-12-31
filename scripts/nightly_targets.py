@@ -17,6 +17,17 @@ TARGETS = {
         'supportedChannels': ['nightly'],
         'fullInstall': True,
     },
+    'm5stack_paper_mono': {
+        'deviceSlug': 'papermono',
+        'versionSlug': 'pmono',
+        'models': ['m5stack_paper_mono'],
+        'boardTag': 'papermono',
+        'chip': 'ESP32-S3',
+        'chipId': 0x0009,
+        'environments': {'nightly': 'papermono_nightly'},
+        'supportedChannels': ['nightly'],
+        'fullInstall': True,
+    },
 }
 
 FLAVOR_TOKENS = {'global': 'global', 'zh-CN': 'cn'}

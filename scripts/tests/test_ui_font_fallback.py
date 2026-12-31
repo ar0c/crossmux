@@ -44,7 +44,13 @@ struct EpdFontFamily {
   bool hasCodepoint(uint32_t cp, Style) const { return coverage.contains(cp); }
   void getTextDimensions(const char*,int* w,int* h,Style) const { measured=this;*w=20;*h=20; }
 };
+constexpr int kGlyphScaleOne=256;
 struct GfxRenderer {
+  bool isScalingUi() const { return false; }
+  int uiGlyphScale(int) const { return 256; }
+  static int scaledUiLength(int px) { return px; }
+  static int scaledUiEdge(int px) { return px; }
+  struct PixelScope { explicit PixelScope(const GfxRenderer&) {} };
   std::map<int,EpdFontFamily> fontMap;
   std::map<int,std::array<int,2>> fallbackFontMap_;
   std::map<int,int> preferredFontMap_;
@@ -56,6 +62,7 @@ struct GfxRenderer {
 };
 ''' + method(renderer, 'int GfxRenderer::resolveFontFamilyId(')
             + method(renderer, 'int GfxRenderer::resolveTextFontId(')
+            + method(renderer, 'constexpr int scaleGlyphMetric(')
             + method(renderer, 'int GfxRenderer::getTextWidth(') + r'''
 int main() {
   GfxRenderer r;
@@ -98,11 +105,12 @@ int main() {
     def test_high_dpi_reader_family_does_not_replace_ui(self):
         system = (ROOT / 'src/SdCardFontSystem.cpp').read_text()
         table = system[system.index('struct UiFontSize'):system.index('}  // namespace', system.index('struct UiFontSize'))]
-        run_cpp(r'''
+        program = (r'''
 #define ENABLE_CHINESE_VERSION 1
 #define CROSSMUX_UI_PROFILE_HIGH_DPI 1
 #define SIMULATOR 1
-#define FREEINK_DEVICE_READPICO 1
+#define BOARD_HAS_PSRAM 1
+namespace memory { bool psramHasHeadroom(int,int,int) { return true; } }
 #define LOG_DBG(...) ((void)0)
 #include <cassert>
 #include <cstdint>
@@ -125,10 +133,12 @@ struct Manager {
   std::string family="Reader A";
   std::vector<int> sizes;
   const std::string& currentFamilyName() { return family; }
-  int loadFamilyExtraSize(const Family&,GfxRenderer&,int size) { sizes.push_back(size); return 100+size; }
+  int getFontId(const std::string&,uint8_t=0)const{return 700;}
+  int loadFamilyExtraSize(const Family&,GfxRenderer&,int size,int fontId) { sizes.push_back(size); return fontId; }
 };
 struct SdCardFontSystem {
   Registry registry_; Manager manager_;
+  static int variantFontId(int,uint8_t pointSize){return 100+pointSize;}
   void setupUiFallbacks(GfxRenderer&);
 };
 ''' + table + method(system, 'void SdCardFontSystem::setupUiFallbacks(') + r'''
@@ -144,10 +154,13 @@ int main() {
 }
 ''')
 
+        for device in ("READPICO", "METALIO_EINK4_PLUS"):
+            run_cpp(program, defines=(f"FREEINK_DEVICE_{device}=1",))
+
     def test_high_dpi_vector_ui_keeps_builtin_backup(self):
         system = (ROOT / 'src/SdCardFontSystem.cpp').read_text()
         table = system[system.index('struct UiFontSize'):system.index('}  // namespace', system.index('struct UiFontSize'))]
-        run_cpp(r'''
+        program = (r'''
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -167,7 +180,7 @@ size_t heap_caps_get_free_size(int) { return 1024*1024; }
 struct TtfEpdFont {
   static inline int failSize=0;
   int size=0;
-  bool load(int pt,bool,int,int) { size=pt;return pt!=failSize; }
+  bool loadVariantOf(const TtfEpdFont& master,int pt,bool,int,int) { assert(master.size==14);size=pt;return pt!=failSize; }
   int family() const { return size; }
 };
 template<class T> auto makeUniqueNoThrow() { return std::make_unique<T>(); }
@@ -182,6 +195,7 @@ struct GfxRenderer {
 };
 struct SdCardFontSystem {
   std::string ttfFamily_="SD";
+  TtfEpdFont master{14};TtfEpdFont* ttf_=&master;
   std::vector<std::unique_ptr<TtfEpdFont>> ttfUi_;
   std::vector<int> ttfUiIds_;
   void addTtfSources(TtfEpdFont&) {}
@@ -203,7 +217,10 @@ int main() {
     assert(system.ttfUi_.capacity()>=5 && system.ttfUiIds_.capacity()>=5);
   }
 }
-''', defines=('CROSSMUX_UI_PROFILE_HIGH_DPI','FREEINK_DEVICE_READPICO=1'))
+''')
+
+        for device in ("READPICO", "METALIO_EINK4_PLUS"):
+            run_cpp(program, defines=("CROSSMUX_UI_PROFILE_HIGH_DPI", f"FREEINK_DEVICE_{device}=1"))
 
     def test_high_dpi_vector_unload_preserves_fixed_ui(self):
         system = (ROOT / 'src/SdCardFontSystem.cpp').read_text()
@@ -223,20 +240,23 @@ struct SdCardFontSystem {
   std::string ttfFamily_="Reader";
   int ttfFontId_=114, ttfPointSize_=14;
   std::vector<int> ttfUiIds_{108,110}, ttfUi_{8,10};
+  struct Variant {int fontId;};std::vector<Variant> ttfVariants_{{120},{122}};
   OwnedFont ttf_; bool sourcesFreed=false;
-  void freeTtfSources() { sourcesFreed=true; }
+  void freeTtfSources() {assert(ttfVariants_.empty()&&ttfUi_.empty()&&ttf_.freed);sourcesFreed=true;}
+  void clearTtfVariants(GfxRenderer&);
   void unloadTtf(GfxRenderer&);
 };
-''' + method(system, 'void SdCardFontSystem::unloadTtf(') + r'''
+''' + method(system, 'void SdCardFontSystem::clearTtfVariants(')
+            + method(system, 'void SdCardFontSystem::unloadTtf(') + r'''
 int main() {
   GfxRenderer renderer; SdCardFontSystem system;
   system.unloadTtf(renderer);
   assert(renderer.fixedUiFallback);
-  assert((renderer.removed==std::vector<int>{108,110,114}));
+  assert((renderer.removed==std::vector<int>{120,122,108,110,114}));
   assert(system.ttf_.freed && system.sourcesFreed && system.ttfFamily_.empty());
   assert(system.ttfUiIds_.empty() && system.ttfUi_.empty() && system.ttfFontId_==0);
   system.unloadTtf(renderer);
-  assert(renderer.removed.size()==3);
+  assert(renderer.removed.size()==5);
 }
 ''', defines=('CROSSMUX_UI_PROFILE_HIGH_DPI',))
 
@@ -323,7 +343,7 @@ const void* measured=nullptr;
 const void* drawn=nullptr;
 std::vector<int> drawnXs;
 struct EpdFontFamily {
-  enum Style { REGULAR=0, BOLD=1, SUP=16, SUB=32 };
+  enum Style { REGULAR=0, BOLD=1, SUP=16, SUB=32, SMALL_CAPS=64 };
   std::set<uint32_t> coverage;
   const EpdFontData* getData(Style) const { static EpdFontData data{}; data.ascender=12; return &data; }
   bool hasCodepoint(uint32_t cp, Style = REGULAR) const { return coverage.contains(cp); }
@@ -342,7 +362,7 @@ enum class TextRotation { None };
 template<TextRotation> void renderCharImpl(const auto&, int, const EpdFontFamily& font, uint32_t,
                                          int x,int,bool,EpdFontFamily::Style,uint8_t) { drawn=&font; drawnXs.push_back(x); }
 void renderCharScaled(const auto&, int, const EpdFontFamily& font, uint32_t,
-                      int x,int,bool,EpdFontFamily::Style,uint8_t) { drawn=&font; drawnXs.push_back(x); }
+                      int x,int,bool,EpdFontFamily::Style,int,int,uint8_t) { drawn=&font; drawnXs.push_back(x); }
 struct FontCacheManager {
   bool isScanning() const { return false; }
   void recordText(const char*,int,EpdFontFamily::Style) {}
@@ -359,7 +379,13 @@ struct SdCardFont {
     assert(std::string(getter(ctx,2))=="…");
   }
 };
+constexpr int kGlyphScaleOne=256;
 struct GfxRenderer {
+  bool isScalingUi() const { return false; }
+  int uiGlyphScale(int) const { return kGlyphScaleOne; }
+  static int scaledUiLength(int px) { return px; }
+  static int scaledUiEdge(int px) { return px; }
+  struct PixelScope { explicit PixelScope(const GfxRenderer&) {} };
   int syntheticBoldPixels=0, renderMode=0;
   FontCacheManager* fontCacheManager_=nullptr;
   mutable int warmed=0;
@@ -403,14 +429,14 @@ struct SdCardFontManager {
   int failSize=0, loads=0, readerCacheLoads=0;
   std::set<uint32_t> coverage{'A', 0x4E00, 0x3042, 0x03B1, 0x0627};
   const std::string& currentFamilyName() const { return loadedFamilyName_; }
-  int getFontId(const std::string&) const;
-  int loadFile(const SdCardFontFileInfo& file, const char*, GfxRenderer& r, bool flash, bool cache) {
+  int getFontId(const std::string&,uint8_t=0) const;
+  int loadFile(const SdCardFontFamilyInfo&, const SdCardFontFileInfo& file, GfxRenderer& r, bool flash, bool cache,int fontIdOverride=0) {
     if (file.pointSize==failSize) return 0;
     assert(loaded_.size()<loaded_.capacity()); // every face fits the preallocated slots
     ++loads;
     readerCacheLoads += cache;
     assert(!flash);
-    int id=100+file.pointSize;
+    int id=fontIdOverride?fontIdOverride:100+file.pointSize;
     r.fontMap[id]={coverage};
     auto* font=new SdCardFont;
     r.sdCardFonts_[id]=font;
@@ -418,7 +444,7 @@ struct SdCardFontManager {
     return id;
   }
   bool loadFamily(const SdCardFontFamilyInfo&, GfxRenderer&, uint8_t, bool=false);
-  int loadFamilyExtraSize(const SdCardFontFamilyInfo&, GfxRenderer&, uint8_t);
+  int loadFamilyExtraSize(const SdCardFontFamilyInfo&, GfxRenderer&, uint8_t,int);
   void unloadAll(GfxRenderer&);
 };
 struct Registry {
@@ -430,10 +456,14 @@ struct Registry {
 struct SdCardFontSystem {
   Registry registry_;
   SdCardFontManager manager_;
+  static int variantFontId(int,uint8_t pointSize){return 100+pointSize;}
   void setupUiFallbacks(GfxRenderer&);
 };
 ''' + table + '\n' + method(renderer, 'int GfxRenderer::resolveFontFamilyId(') + '\n'
         program += method(renderer, 'int GfxRenderer::resolveTextFontId(') + '\n'
+        program += 'constexpr int SMALL_CAPS_SCALE_NUM=3, SMALL_CAPS_SCALE_DEN=4;\n'
+        program += method(renderer, 'constexpr int scaleGlyphMetric(') + '\n'
+        program += method(renderer, 'constexpr int32_t scaleSmallCapAdvance(') + '\n'
         for name in ('bool SdCardFontManager::loadFamily(', 'int SdCardFontManager::loadFamilyExtraSize(',
                      'void SdCardFontManager::unloadAll(', 'int SdCardFontManager::getFontId('):
             program += method(manager, name) + '\n'
@@ -625,6 +655,7 @@ int main() {
         configurations = (
             ('readpico', ['CONFIG_IDF_TARGET_ESP32S3=1', 'BOARD_HAS_PSRAM', 'FREEINK_DEVICE_READPICO=1'], True),
             ('readpico_simulator', ['SIMULATOR', 'CROSSPOINT_EMULATED=1', 'FREEINK_DEVICE_READPICO=1'], True),
+            ('metalio_plus', ['CONFIG_IDF_TARGET_ESP32S31=1', 'BOARD_HAS_PSRAM', 'FREEINK_DEVICE_METALIO_EINK4_PLUS=1'], True),
             ('s3', ['CONFIG_IDF_TARGET_ESP32S3=1', 'BOARD_HAS_PSRAM'], True),
             ('c3', ['CONFIG_IDF_TARGET_ESP32C3=1'], False),
             ('s3_no_psram', ['CONFIG_IDF_TARGET_ESP32S3=1'], False),
@@ -639,7 +670,7 @@ int main() {
                 with self.subTest(target=name):
                     subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
                                     '-DENABLE_CHINESE_VERSION=1', f'-DEXPECT_ENABLED={int(enabled)}',
-                                    f'-DEXPECT_READPICO={int(name.startswith("readpico"))}',
+                                    f'-DEXPECT_READPICO={int(name.startswith("readpico") or name.startswith("metalio_plus"))}',
                                     *[f'-D{value}' for value in defines],
                                     '-I', str(ROOT / 'lib/Utf8'), '-I', str(ROOT / 'lib/EpdFont'),
                                     '-I', str(ROOT / 'lib/MiniBidi'), str(cpp),

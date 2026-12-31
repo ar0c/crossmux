@@ -29,4 +29,7 @@ class SleepActivity final : public Activity {
 
   bool fromTimeout = false;
   HalEnvironmentSensor::Reading environment_;
+  // Cover + Transparent: the cover under the overlay, and the same cover while its gray planes are redrawn.
+  mutable const Bitmap* overlayCover = nullptr;
+  mutable const Bitmap* overlayGrayCover = nullptr;
 };

@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = textwrap.dedent((ROOT / '.github/workflows/pr-firmware-links.yml').read_text().split('script: |\n', 1)[1])
 FIRMWARE = 'crossmux-ar0c-waveshare-epaper-397-firmware.bin'
+PAPERMONO_FIRMWARE = 'crossmux-ar0c-papermono-firmware.bin'
 RETIRED = ['firmware.bin', 'firmware-sticky.bin', 'firmware-x4pro.bin', 'firmware-x4c.bin', 'firmware-papermono.bin']
 RUNNER = r'''
 const fixture = JSON.parse(require('fs').readFileSync(0, 'utf8'));
@@ -57,10 +58,12 @@ class PrFirmwareLinksTest(unittest.TestCase):
 
     def test_only_maintained_builds_remain_linked(self):
         artifacts = [{'id': i + 1, 'name': name, 'expired': False}
-                     for i, name in enumerate([FIRMWARE, *RETIRED])]
+                     for i, name in enumerate([FIRMWARE, PAPERMONO_FIRMWARE, *RETIRED])]
         body = self.run_workflow(artifacts=artifacts)[0]['body']
         self.assertIn('/artifacts/1', body)
-        for artifact in artifacts[1:]:
+        self.assertIn(f'[M5Stack Paper Mono (`{PAPERMONO_FIRMWARE}`)]', body)
+        self.assertIn('/artifacts/2', body)
+        for artifact in artifacts[2:]:
             self.assertNotIn(f"/artifacts/{artifact['id']}", body)
 
     def test_missing_or_expired_artifacts_show_no_download(self):

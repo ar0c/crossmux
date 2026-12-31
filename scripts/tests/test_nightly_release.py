@@ -60,10 +60,13 @@ class NightlyTargetTest(unittest.TestCase):
             )
         self.assertEqual(urlopen.call_count, 2)
 
-    def test_matrix_has_only_waveshare_s3_firmware(self):
+    def test_matrix_has_maintained_s3_firmware_targets(self):
         self.assertEqual(package_nightly_target.matrix('nightly')['include'], [
             {'targetId': 'waveshare_epaper_397', 'deviceSlug': 'waveshare-epaper-397',
-             'environment': 'waveshare_epaper_397_nightly'}])
+             'environment': 'waveshare_epaper_397_nightly'},
+            {'targetId': 'm5stack_paper_mono', 'deviceSlug': 'papermono',
+             'environment': 'papermono_nightly'},
+        ])
         with self.assertRaises(KeyError):
             package_nightly_target.matrix('stable')
         config = configparser.ConfigParser(interpolation=None)
@@ -73,8 +76,9 @@ class NightlyTargetTest(unittest.TestCase):
 
 
     def test_runtime_models_and_board_tags_are_explicit(self):
-        self.assertEqual(set(nightly_targets.TARGETS), {'waveshare_epaper_397'})
+        self.assertEqual(set(nightly_targets.TARGETS), {'waveshare_epaper_397', 'm5stack_paper_mono'})
         self.assertEqual(nightly_targets.TARGETS['waveshare_epaper_397']['boardTag'], 'waveshare_epaper_397')
+        self.assertEqual(nightly_targets.TARGETS['m5stack_paper_mono']['boardTag'], 'papermono')
 
 
     def test_versions_are_nightly_release_candidates(self):
@@ -86,12 +90,23 @@ class NightlyTargetTest(unittest.TestCase):
             nightly_targets.version_for('1.5.7', 'waveshare_epaper_397', 'nightly', 'zh-CN', '12345678'),
             '1.5.7-1234567-ws397-rc',
         )
+        self.assertEqual(
+            nightly_targets.version_for('1.5.7', 'm5stack_paper_mono', 'nightly', 'global', '12345678'),
+            '1.5.7-1234567-pmono-rc',
+        )
+        self.assertEqual(
+            nightly_targets.version_for('1.5.7', 'm5stack_paper_mono', 'nightly', 'zh-CN', '12345678'),
+            '1.5.7-1234567-pmono-rc',
+        )
         self.assertNotIn(
             'beta',
             nightly_targets.version_for('1.5.7', 'waveshare_epaper_397', 'nightly', 'global', '1234567'),
         )
         self.assertLess(len(nightly_targets.version_for(
             '1.6.0', 'waveshare_epaper_397', 'nightly', 'global', 'abcdef0', 'local'
+        )), 32)
+        self.assertLess(len(nightly_targets.version_for(
+            '1.6.0', 'm5stack_paper_mono', 'nightly', 'global', 'abcdef0', 'local'
         )), 32)
         for revision in ('unknown', '123456', '123456g'):
             with self.subTest(revision=revision), self.assertRaises(ValueError):
@@ -108,17 +123,20 @@ class NightlyTargetTest(unittest.TestCase):
         self.assertIn('actions: read', workflow)
         self.assertIn('scripts/promote_ci_firmware.py seal', hardware)
         self.assertIn('firmware-nightly-waveshare_epaper_397-ci-${{ github.run_attempt }}', hardware)
+        self.assertIn('firmware-nightly-m5stack_paper_mono-ci-${{ github.run_attempt }}', hardware)
         self.assertIn('python3 scripts/package_nightly_target.py waveshare_epaper_397 --channel nightly', hardware)
+        self.assertIn('python3 scripts/package_nightly_target.py m5stack_paper_mono --channel nightly', hardware)
         self.assertNotIn('x4pro', hardware)
         self.assertNotIn('xteink_x4_pro', workflow)
         self.assertNotIn('gh release delete', workflow)
         self.assertNotIn('gh release delete-asset', workflow)
 
 
-    def test_dispatch_rejects_retired_firmware_and_selects_waveshare(self):
+    def test_dispatch_rejects_retired_firmware_and_selects_maintained_targets(self):
         workflow = (ROOT / '.github/workflows/nightly.yml').read_text()
-        self.assertIn('auto|waveshare_epaper_397)', workflow)
-        self.assertIn('target_args=(--only-target waveshare_epaper_397)', workflow)
+        self.assertIn('waveshare_epaper_397|m5stack_paper_mono)', workflow)
+        self.assertIn('target_args=(--only-target "$RELEASE_TARGET")', workflow)
+        self.assertIn('targets_json=\'["waveshare_epaper_397","m5stack_paper_mono"]\'', workflow)
         self.assertNotIn('publish_stable_release:', workflow)
         self.assertNotIn('  push:', workflow)
 
@@ -301,7 +319,8 @@ class NightlyIndexTest(unittest.TestCase):
         self.write_pair('waveshare_epaper_397')
         new = build_nightly_index.build_index(self.root, 'global', 'https://example.com/', 'new', 'new', 'nightly',
                                               only_target='waveshare_epaper_397', previous=old)
-        self.assertEqual(set(new['targets']), {'waveshare_epaper_397'})
+        self.assertEqual(set(new['targets']), {'waveshare_epaper_397', 'm5stack_paper_mono'})
+        self.assertEqual(new['targets']['m5stack_paper_mono']['variants']['global']['crossmuxSha'], 'c' * 40)
         self.assertEqual(json.dumps(old, sort_keys=True), snapshot)
 
 
@@ -616,12 +635,12 @@ class PublishedNightlyTest(unittest.TestCase):
         self.fetches[url] = self.fetches.get(url, 0) + 1
         return self.store[url]
 
-    def test_scoped_publish_verifies_only_waveshare_assets(self):
+    def test_scoped_publish_verifies_maintained_targets_and_allows_preserved_revision(self):
         result = verify_nightly_release.verify_release(self.index_url, self.current_sha, 'nightly', self.fetch,
                                                        only_target='waveshare_epaper_397')
-        self.assertEqual(result['targets'], 1)
-        self.assertEqual(result['currentTargets'], 1)
-        self.assertEqual(result['assets'], 4)
+        self.assertEqual(result['targets'], len(nightly_targets.TARGETS))
+        self.assertEqual(result['currentTargets'], len(nightly_targets.TARGETS))
+        self.assertEqual(result['assets'], 4 * len(nightly_targets.TARGETS))
 
 
     def test_verifies_complete_current_release_with_one_asset_fetch(self):

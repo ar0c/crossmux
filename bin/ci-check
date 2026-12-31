@@ -41,6 +41,9 @@ if [[ "$QUICK" == true ]]; then
   exit 0
 fi
 
+echo "Building Metalio E-Ink4-Plus with the isolated S31 toolchain..."
+PLATFORMIO_CORE_DIR="${TMPDIR:-/tmp}/crossmux-s31-pio" PLATFORMIO_BUILD_DIR=.pio/build-s31 pio run -e metalio_eink4_plus
+
 echo "Running host unit tests..."
 cmake -S test -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/test
@@ -50,12 +53,14 @@ bash freeink-sdk/libs/ui/FreeInkUI/test/host/run.sh
 python3 freeink-sdk/libs/display/EpdiyLcd/test/host/test_transactions.py
 python3 -m unittest discover -v -s scripts/tests
 
-echo "Building Waveshare 3.97 Nightly firmware and simulator..."
+echo "Building Waveshare 3.97 + PaperMono Nightly firmware and simulator..."
 export CROSSPOINT_RC_HASH="$(git rev-parse --short=7 HEAD)"
 export CROSSPOINT_BUILD_KIND=rc
-pio run -e waveshare_epaper_397_nightly -e simulator
+pio run -e waveshare_epaper_397_nightly -e papermono_nightly -e simulator
 python3 scripts/package_nightly_target.py waveshare_epaper_397 --channel nightly
 (cd dist/nightly/waveshare_epaper_397 && sha256sum --check *-SHA256SUMS)
+python3 scripts/package_nightly_target.py m5stack_paper_mono --channel nightly
+(cd dist/nightly/m5stack_paper_mono && sha256sum --check *-SHA256SUMS)
 
 echo "Local CI checks passed."
 echo "Remember to use a semantic PR title, for example: fix: handle malformed epub"

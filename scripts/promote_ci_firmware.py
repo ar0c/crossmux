@@ -17,7 +17,7 @@ import urllib.request
 import zipfile
 
 from ci_firmware_package import (
-    TARGET, context, expected_identity, package_names, provenance_name, seal, verify_seal,
+    TARGET, TARGETS, context, expected_identity, package_names, provenance_name, seal, verify_seal,
 )
 
 WORKFLOW = '.github/workflows/ci.yml'
@@ -25,8 +25,8 @@ MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_JSON = 2 * 1024 * 1024
 
 
-def artifact_name(attempt):
-    return f'firmware-nightly-{TARGET}-ci-{attempt}'
+def artifact_name(attempt, target=TARGET):
+    return f'firmware-nightly-{target}-ci-{attempt}'
 
 
 def validate_run(run, repository, ref, revision):
@@ -43,10 +43,10 @@ def validate_run(run, repository, ref, revision):
     return expected
 
 
-def validate_artifact(artifact, run):
+def validate_artifact(artifact, run, target=TARGET):
     source = artifact.get('workflow_run', {})
     if (type(artifact.get('id')) is not int or artifact['id'] <= 0
-            or artifact.get('name') != artifact_name(run['run_attempt']) or artifact.get('expired') is not False
+            or artifact.get('name') != artifact_name(run['run_attempt'], target) or artifact.get('expired') is not False
             or type(artifact.get('size_in_bytes')) is not int or not 0 < artifact['size_in_bytes'] <= MAX_ARCHIVE
             or not isinstance(artifact.get('digest'), str)
             or not re.fullmatch(r'sha256:[0-9a-f]{64}', artifact['digest'])
@@ -60,7 +60,7 @@ def validate_artifact(artifact, run):
         raise ValueError('CI artifact expired; rerun the complete CI workflow')
 
 
-def select_source(api, repository, ref, revision, run_id='auto'):
+def select_source(api, repository, ref, revision, run_id='auto', target=TARGET):
     base = f'/repos/{repository}/actions'
     if run_id == 'auto':
         query = urllib.parse.urlencode({'head_sha': revision, 'branch': ref.split('/', 2)[2],
@@ -86,12 +86,12 @@ def select_source(api, repository, ref, revision, run_id='auto'):
     matches = []
     for page in range(1, 11):
         artifacts = api.json(f'{base}/runs/{run_id}/artifacts?per_page=100&page={page}')['artifacts']
-        matches.extend(item for item in artifacts if item.get('name') == artifact_name(run['run_attempt']))
+        matches.extend(item for item in artifacts if item.get('name') == artifact_name(run['run_attempt'], target))
         if len(artifacts) < 100:
             break
     if len(matches) != 1:
         raise ValueError('Expected one complete package from this CI attempt; rerun all CI jobs')
-    validate_artifact(matches[0], run)
+    validate_artifact(matches[0], run, target)
     return run, matches[0]
 
 
@@ -145,8 +145,8 @@ class GitHub:
             raise ValueError('CI archive size or GitHub SHA-256 digest mismatch')
 
 
-def extract_package(archive, destination):
-    expected = package_names() | {provenance_name()}
+def extract_package(archive, destination, target=TARGET):
+    expected = package_names(target) | {provenance_name(target)}
     with zipfile.ZipFile(archive) as bundle:
         files = bundle.infolist()
         if len(files) != len(expected) or {entry.filename for entry in files} != expected:
@@ -162,34 +162,35 @@ def extract_package(archive, destination):
                 shutil.copyfileobj(source, out)
 
 
-def promote(api, root, repository, ref, output, run_id='auto'):
-    revision, _sdk, _version = expected_identity(root)
+def promote(api, root, repository, ref, output, run_id='auto', target=TARGET):
+    revision, _sdk, _version = expected_identity(root, target)
     context(repository, ref, 1, 1)
-    run, artifact = select_source(api, repository, ref, revision, run_id)
+    run, artifact = select_source(api, repository, ref, revision, run_id, target)
     with tempfile.TemporaryDirectory(prefix='crossmux-ci-promote-') as directory:
         work = Path(directory)
         archive = work / 'package.zip'
         api.download(repository, artifact, archive)
         package = work / 'package'
-        extract_package(archive, package)
-        record = verify_seal(root, package, repository, ref, run['id'], run['run_attempt'])
+        extract_package(archive, package, target)
+        record = verify_seal(root, package, repository, ref, run['id'], run['run_attempt'], target)
         # A rerun or deletion during download must not silently change our source.
         current = api.json(f"/repos/{repository}/actions/runs/{run['id']}")
         validate_run(current, repository, ref, revision)
         current_artifact = api.json(f"/repos/{repository}/actions/artifacts/{artifact['id']}")
-        validate_artifact(current_artifact, current)
+        validate_artifact(current_artifact, current, target)
         if current['run_attempt'] != run['run_attempt'] or current_artifact != artifact:
             raise ValueError('CI run/artifact changed during promotion')
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(package, output)  # Fresh destination only; never mix old release files.
     return {'runId': run['id'], 'runAttempt': run['run_attempt'], 'artifactId': artifact['id'],
             'artifactDigest': artifact['digest'], 'version': record['version'], 'crossmuxSha': revision,
-            'firmwareFiles': record['files']}
+            'targetId': target, 'firmwareFiles': record['files']}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['seal', 'promote'])
+    parser.add_argument('--target', choices=TARGETS, default=TARGET)
     parser.add_argument('--package', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--repository', default=os.environ.get('GITHUB_REPOSITORY'))
@@ -202,17 +203,17 @@ def main():
         if not args.package:
             parser.error('--package is required for seal')
         seal(root, args.package, args.repository, args.ref,
-             int(args.run_id or os.environ['GITHUB_RUN_ID']), args.run_attempt)
+             int(args.run_id or os.environ['GITHUB_RUN_ID']), args.run_attempt, args.target)
         print('Sealed complete CI package:', args.package)
     else:
         if not args.output:
             parser.error('--output is required for promote')
         result = promote(GitHub(os.environ.get('GH_TOKEN')), root, args.repository, args.ref,
-                         args.output, args.run_id or 'auto')
+                         args.output, args.run_id or 'auto', args.target)
         print(json.dumps(result, indent=2))
         if path := os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(path, 'a', encoding='utf-8') as summary:
-                summary.write(f"## Reused verified CI firmware\n\nCI run: `{result['runId']}` "
+                summary.write(f"## Reused verified CI firmware ({result['targetId']})\n\nCI run: `{result['runId']}` "
                               f"attempt `{result['runAttempt']}`; artifact `{result['artifactId']}`\n\n"
                               f"SHA: `{result['crossmuxSha']}`\n\nArchive: `{result['artifactDigest']}`\n")
 

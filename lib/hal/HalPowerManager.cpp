@@ -174,15 +174,20 @@ void HalPowerManager::begin() {
   if (BoardConfig::ACTIVE.batteryAdc >= 0) {
     pinMode(BoardConfig::ACTIVE.batteryAdc, INPUT);
   }
+  // Board charger setup (Picco SGM41562: stock charge voltage and limits); a
+  // no-op on boards without a configurable charger.
+  if (BatteryMonitor::configureCharger()) LOG_INF("PWR", "Charger configured");
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (!setCpuFrequencyMhz(320)) LOG_ERR("PWR", "Could not set the 320 MHz EPDiy clock");
+#endif
   normalFreq = getCpuFrequencyMhz();
   modeMutex = xSemaphoreCreateMutex();
   assert(modeMutex != nullptr);
 }
 
 void HalPowerManager::setPowerSaving(bool enabled) {
-#if FREEINK_DEVICE_MURPHY_M4
-  // Hardware validation found FT6336U touch unreliable after runtime CPU clock
-  // changes. The main loop still uses its 50 ms idle delay on this target.
+#if FREEINK_DEVICE_MURPHY_M4 || FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // Keep the S31 LCD feed stable and avoid changing clocks during background touch on Murphy.
   (void)enabled;
   return;
 #else
@@ -219,13 +224,14 @@ void HalPowerManager::setPowerSaving(bool enabled) {
 #endif
 }
 
-void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
+void HalPowerManager::startDeepSleep(HalGPIO& gpio, const bool wakeOnHeldButton) const {
   // Frontlight and touch may share I2C; turn the light off before releasing it.
   Frontlight.setOn(false);
 #if FREEINK_DEVICE_WAVESHARE_EPAPER_397
   Waveshare397Power::waitForPowerButtonRelease();
 #endif
-#if defined(ENABLE_SERIAL_LOG) && !FREEINK_DEVICE_METALIO_EINK4 && !FREEINK_DEVICE_READPICO
+#if defined(ENABLE_SERIAL_LOG) && !FREEINK_DEVICE_METALIO_EINK4 && !FREEINK_DEVICE_READPICO && \
+    !FREEINK_DEVICE_METALIO_EINK4_PLUS
   // Tear down HWCDC so the host sees a clean disconnect and the peripheral
   // doesn't hold power domains that interfere with USB-powered GPIO wake.
   // logSerial is the raw HWCDC reference; Serial is the MySerialImpl proxy
@@ -281,7 +287,16 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   // deep-sleep command while its rail is still up (enterDeepSleep() in main.cpp
   // guarantees that ordering).
   gpio.prepareForDeepSleep();
-#if FREEINK_DEVICE_METALIO_EINK4
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  Frontlight.setOn(false);
+  freeink::metalioplus::powerOff();
+  constexpr auto wakePin = freeink::metalioplus::EXPANDER_INT_GPIO;
+  if (esp_sleep_is_valid_wakeup_gpio(wakePin) && freeink::metalioplus::prepareKeyWake()) {
+    freeink::PowerManager::armWakeOnPins(1ULL << wakePin);
+    freeink::PowerManager::deepSleep();
+  }
+  freeink::metalioplus::waitForPowerKeyThenRestart();
+#elif FREEINK_DEVICE_METALIO_EINK4
   // Keep USB diagnostics available if external power prevents the hardware cut.
   if (!freeink::metalio::powerOff()) LOG_ERR("PWR", "Metalio shutdown pulse failed; falling back to deep sleep");
   freeink::PowerManager::deepSleepUntilPowerButton();
@@ -289,17 +304,27 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
   freeink::PowerManager::powerDownRailsForSleep();
 
 #if FREEINK_DEVICE_WAVESHARE_EPAPER_397
-  if (Waveshare397Power::shutdown()) {
-    delay(500);  // Battery power normally disappears before this returns.
-  } else {
-    LOG_ERR("PWR", "AXP2101 shutdown failed; falling back to ESP deep sleep");
+  // No AXP2101 soft-off: on this board it does not reliably cut MCU power, and the
+  // power key (GPIO38) is not an RTC pin, so whichever state the cut landed in left
+  // only one of PWR / confirm able to wake. Always ESP deep sleep, woken by any rotary
+  // key; a long PWR hold remains the PMIC hard-off. GPIO0 is a strap, so not a wake pin.
+  if (!Waveshare397Power::setDisplayPower(false) || !Waveshare397Power::setAudioPower(false)) {
+    LOG_ERR("PWR", "AXP2101 rail shutdown failed before deep sleep");
   }
-  // A failed PMIC shutdown still needs a usable wake source. GPIO5 is the
-  // confirm key at runtime; it is also the fallback when USB keeps the MCU on.
-  constexpr int8_t FALLBACK_WAKE_PIN = 5;
-  pinMode(FALLBACK_WAKE_PIN, INPUT_PULLUP);
-  while (digitalRead(FALLBACK_WAKE_PIN) == LOW) delay(50);
-  freeink::PowerManager::armWakeOnPins(1ULL << FALLBACK_WAKE_PIN, true);
+  constexpr int8_t WAKE_PINS[] = {4, 5, 6};
+  uint64_t wakeMask = 0;
+  for (const int8_t pin : WAKE_PINS) {
+    pinMode(pin, INPUT_PULLUP);
+    wakeMask |= 1ULL << pin;
+  }
+  const auto anyHeld = [&] {
+    for (const int8_t pin : WAKE_PINS) {
+      if (digitalRead(pin) == LOW) return true;
+    }
+    return false;
+  };
+  while (anyHeld()) delay(50);
+  freeink::PowerManager::armWakeOnPins(wakeMask, true);
   freeink::PowerManager::deepSleep();
 #elif FREEINK_DEVICE_PAPERMONO
   // Its power button is behind the M5PM1 PMIC rather than an ESP GPIO, so
@@ -311,6 +336,10 @@ void HalPowerManager::startDeepSleep(HalGPIO& gpio) const {
 #endif
 
 #if !FREEINK_DEVICE_WAVESHARE_EPAPER_397
+  if (wakeOnHeldButton) {
+    freeink::PowerManager::armPowerButtonWakeup();
+    freeink::PowerManager::deepSleep();
+  }
   // Waits for the power button to be physically released (so holding it doesn't
   // immediately wake the device again), then arms the wake source and sleeps.
   freeink::PowerManager::deepSleepUntilPowerButton();
@@ -426,6 +455,43 @@ HalPowerManager::LightSleepWakeReason HalPowerManager::lightSleepFor(const uint3
   }
 #endif  // FREEINK_DEVICE_READPICO
 }
+
+#if FREEINK_DEVICE_PICCO
+// ponytail: 30 s poll; the SGM41562 status is I2C-only, so USB unplug and
+// charge progress are only seen when the timer fires.
+static constexpr uint64_t USB_HOLD_POLL_US = 30ULL * 1000 * 1000;
+
+bool HalPowerManager::holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent)) const {
+  if (!gpio.isUsbConnected()) return false;
+  LOG_DBG("PWR", "USB power present, holding in light sleep");
+  const auto powerPin = static_cast<gpio_num_t>(BoardConfig::ACTIVE.input.power);
+  // The press that requested sleep may still be down; it must not end the hold.
+  while (digitalRead(powerPin) == LOW) delay(10);  // Picco power button is active-low
+  const BatteryMonitor battery;
+  int lastCharging = -1;
+  int lastPercent = -1;
+  while (gpio.isUsbConnected()) {
+    const bool charging = battery.isCharging();
+    const uint16_t percent = getBatteryPercentage();
+    if (static_cast<int>(charging) != lastCharging || percent != lastPercent) {
+      lastCharging = charging;
+      lastPercent = percent;
+      onStatus(charging, percent);
+    }
+    esp_sleep_enable_timer_wakeup(USB_HOLD_POLL_US);
+    gpio_wakeup_enable(powerPin, GPIO_INTR_LOW_LEVEL);
+    esp_sleep_enable_gpio_wakeup();
+    esp_light_sleep_start();
+    gpio_wakeup_disable(powerPin);
+    // gpio_wakeup_disable() keeps the LOW_LEVEL type, and a later pinMode() would
+    // enable it as an interrupt that storms while the button is held.
+    gpio_set_intr_type(powerPin, GPIO_INTR_DISABLE);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    if (digitalRead(powerPin) == LOW) return true;
+  }
+  return false;
+}
+#endif
 
 uint16_t HalPowerManager::getBatteryPercentage() const {
 #if FREEINK_DEVICE_WAVESHARE_EPAPER_397

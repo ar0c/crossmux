@@ -34,6 +34,8 @@ const char* targetId() {
   return "xteink_x4_pro";
 #elif FREEINK_DEVICE_WAVESHARE_EPAPER_397
   return "waveshare_epaper_397";
+#elif FREEINK_DEVICE_PAPERMONO
+  return "m5stack_paper_mono";
 #else
   return nullptr;
 #endif
@@ -107,6 +109,9 @@ OtaUpdater::OtaUpdaterError OtaUpdater::checkForUpdate(const Channel requestedCh
   latestVersion.clear();
   otaUrl.clear();
   otaSize = totalSize = releaseNoteCount = 0;
+#if FREEINK_DEVICE_PICCO
+  return UNSUPPORTED_CHANNEL;
+#endif
   channel = requestedChannel;
   const char* target = targetId();
   if (!target || (requestedChannel == Channel::Stable && std::strcmp(target, "xteink_x4_pro") != 0)) {
@@ -257,6 +262,9 @@ bool OtaUpdater::isUpdateNewer() const {
 const std::string& OtaUpdater::getLatestVersion() const { return latestVersion; }
 
 OtaUpdater::OtaUpdaterError OtaUpdater::installUpdate(ProgressCallback onProgress, void* ctx) {
+#if FREEINK_DEVICE_PICCO
+  return UNSUPPORTED_CHANNEL;
+#endif
   if (!isUpdateNewer()) {
     return UPDATE_OLDER_ERROR;
   }

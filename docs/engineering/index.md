@@ -32,6 +32,7 @@ that matches your task — don't load everything at once.
 | [sdk-upstream-sync.md](sdk-upstream-sync.md) | Reviewing the September 2026 SDK integration, upstream touch-menu behavior, source snapshots, and hardware acceptance limits. |
 | [upstream-merge-policy.md](upstream-merge-policy.md) | Reconciling upstream guide changes with the canonical `AGENTS.md` layout — how to keep the map thin and route upstream changes into these docs. |
 | [ssd1677-text-aa.md](ssd1677-text-aa.md) | Shared SSD1677 text AA routing, PSRAM fallback and validation. |
+| [high-dpi-ui-profile.md](high-dpi-ui-profile.md) | High-density UI preset, fixed fonts, resource budget and validation. |
 
 ## Related docs outside this directory
 

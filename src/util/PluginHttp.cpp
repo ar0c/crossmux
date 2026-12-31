@@ -1,11 +1,14 @@
 #include "PluginHttp.h"
 
+#include <HalMemory.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <Memory.h>
 #include <SecureHttpClient.h>
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,18 +20,27 @@ namespace {
 constexpr size_t MAX_TOKEN_FILE_SIZE = 2 * 1024;
 
 // Resolves the caller's reused TLS session (or `tmp`) into a configured,
-// connected client, or nullptr if begin() failed.
+// connected client, or nullptr if begin() or the connection failed.
 freeink::SecureHttpClient* openClient(freeink::SecureHttpClient* session, freeink::SecureHttpClient& tmp,
-                                      const std::string& url, const pluginhttp::Headers& headers) {
+                                      const std::string& url, const pluginhttp::Headers& headers,
+                                      const std::function<bool()>& shouldAbort = nullptr) {
   freeink::SecureHttpClient& http = session ? *session : tmp;
   http.setUserAgent("CrossPoint");
   // Same trust posture as every other SecureNet consumer: no CA bundle ships
   // with the transport, so verification is skipped; traffic stays encrypted.
   http.setInsecure();
   http.setTimeout(30000);
-  if (!http.begin(url)) return nullptr;
+  if (!http.begin(pluginhttp::escapeUrl(url))) return nullptr;
+  // Handshake first: the client's copy of a large header (a session cookie can
+  // be several KB) would otherwise take heap the handshake needs.
+  if (!http.connect(shouldAbort)) return nullptr;
   for (const auto& h : headers) http.addHeader(h.first, h.second);
   return &http;
+}
+
+// A chunked body's Content-Length, if any, is not its size.
+bool hasKnownLength(const freeink::SecureHttpClient& http) {
+  return http.hasContentLength() && http.getHeader("transfer-encoding").empty();
 }
 }  // namespace
 
@@ -118,6 +130,24 @@ std::string urlEncodeQuery(const std::string& s) {
   return out;
 }
 
+std::string escapeUrl(const std::string& url) {
+  const auto kept = [](const unsigned char c) { return c > 0x20 && c < 0x7F; };
+  const size_t escaped =
+      std::count_if(url.begin(), url.end(), [&](const char c) { return !kept(static_cast<unsigned char>(c)); });
+  std::string out;
+  out.reserve(url.size() + 2 * escaped);
+  for (const unsigned char c : url) {
+    if (kept(c)) {
+      out += static_cast<char>(c);
+    } else {
+      char buf[4];
+      snprintf(buf, sizeof(buf), "%%%02X", c);
+      out += buf;
+    }
+  }
+  return out;
+}
+
 std::string inPluginDir(const std::string& pluginDir, const char* path) {
   if (!path || !path[0] || path[0] == '/') return path ? path : "";
   return pluginDir + "/" + path;
@@ -130,43 +160,109 @@ static bool allowedFile(const std::string& file) {
   return false;
 }
 
-bool loadTokenFromFile(const std::string& file, const std::string& path, std::string& out) {
-  out.clear();
-  if (file.empty()) return true;  // token-less plugin
-  if (!allowedFile(file)) return false;
+static bool tokenSiblingPaths(const std::string& file, std::string& temp, std::string& backup) {
+  if (file.size() > SIZE_MAX / 2 - 5) return false;
+  const size_t bytes = file.size() + 5;
+  const auto heap = HalMemory::getDefaultHeap();
+  // Two variable-length cold-path names outlive the I/O; admit both before reserving.
+  if (!memory::hasAllocationHeadroom(heap.freeBytes, heap.largestBlockBytes, bytes * 2, bytes, 8192, 0)) {
+    LOG_ERR("PHTP", "Low heap for token transaction paths");
+    return false;
+  }
+  temp.reserve(bytes - 1);
+  backup.reserve(bytes - 1);
+  temp.assign(file).append(".tmp");
+  backup.assign(file).append(".bak");
+  return true;
+}
+
+static bool readTokenRecord(const std::string& file, const std::string& path, std::string* out = nullptr) {
   std::string raw;
   if (!Storage.readFileToString("PHTP", file, MAX_TOKEN_FILE_SIZE, raw)) return false;
   JsonDocument doc;
   if (deserializeJson(doc, raw) != DeserializationError::Ok) return false;
-  out = variantToString(resolvePath(doc.as<JsonVariantConst>(), path));
-  return !out.empty();
+  const auto token = resolvePath(doc.as<JsonVariantConst>(), path);
+  if (!token.is<const char*>() && !token.is<int>() && !token.is<long long>()) return false;
+  if (out) *out = variantToString(token);
+  return true;
+}
+
+static bool recoverTokenRecord(const std::string& file, const std::string& path, const std::string& temp,
+                               const std::string& backup) {
+  if (Storage.exists(file.c_str())) return readTokenRecord(file, path);
+  for (const auto* candidate : {&backup, &temp}) {
+    if (!Storage.exists(candidate->c_str())) continue;
+    if (!readTokenRecord(*candidate, path) || !Storage.rename(candidate->c_str(), file.c_str())) {
+      LOG_ERR("PHTP", "Cannot recover token record");
+      return false;
+    }
+    return true;
+  }
+  return true;  // A new token file has no prior record to recover.
+}
+
+bool loadTokenFromFile(const std::string& file, const std::string& path, std::string& out) {
+  out.clear();
+  if (file.empty()) return true;  // token-less plugin
+  if (!allowedFile(file)) return false;
+  HalStorage::StorageLock lock;
+  if (!Storage.exists(file.c_str())) {
+    std::string temp, backup;
+    if (!tokenSiblingPaths(file, temp, backup) || !recoverTokenRecord(file, path, temp, backup)) return false;
+  }
+  return readTokenRecord(file, path, &out) && !out.empty();
 }
 
 bool saveTokenToFile(const std::string& file, const std::string& path, const std::string& value) {
-  if (file.empty()) return false;
-  if (!allowedFile(file)) return false;
+  if (file.empty() || !allowedFile(file)) return false;
+  HalStorage::StorageLock lock;
+  std::string temp, backup;
+  if (!tokenSiblingPaths(file, temp, backup) || !recoverTokenRecord(file, path, temp, backup)) return false;
+  // Reserved siblings with unknown content cannot safely be discarded.
+  for (const auto* sibling : {&temp, &backup}) {
+    if (Storage.exists(sibling->c_str()) && (!readTokenRecord(*sibling, path) || !Storage.remove(sibling->c_str()))) {
+      LOG_ERR("PHTP", "Cannot clear previous token transaction");
+      return false;
+    }
+  }
   JsonDocument doc;
-  // Build the nesting the read path expects (numeric segments unsupported).
   std::vector<std::string> segs;
   splitPath(path, segs);
-  if (segs.empty()) return false;
+  if (segs.empty() || std::any_of(segs.begin(), segs.end(), segIsIndex)) return false;
   JsonVariant node = doc.to<JsonObject>();
   for (size_t i = 0; i + 1 < segs.size(); i++) node = node[segs[i]].to<JsonObject>();
   node[segs.back()] = value;
-  std::string out;
-  serializeJson(doc, out);
-  HalFile f;
-  if (!Storage.openFileForWrite("PHTP", file, f)) return false;
-  const size_t written = f.write(out.data(), out.size());
-  f.flush();
-  if (written != out.size()) {
-    // A short write (SD full, I/O fault) must not persist a truncated token:
-    // the writer would report success, then every later load fails.
-    LOG_ERR("PHTP", "short token write (%u of %u)", static_cast<unsigned>(written), static_cast<unsigned>(out.size()));
-    if (f.isOpen()) f.close();
-    Storage.remove(file.c_str());
+  const size_t expected = measureJson(doc);
+  if (doc.overflowed() || expected > MAX_TOKEN_FILE_SIZE) {
+    LOG_ERR("PHTP", "Invalid or oversized token JSON");
     return false;
   }
+  bool complete;
+  {
+    HalFile output;
+    if (!Storage.openFileForWrite("PHTP", temp, output)) return false;
+    complete = serializeJson(doc, output) == expected;
+    const bool closed = output.close();  // Check the flush before replacing an existing token.
+    complete = complete && closed;
+  }
+  if (!complete) {
+    Storage.remove(temp.c_str());
+    LOG_ERR("PHTP", "Failed to stage complete token JSON");
+    return false;
+  }
+  const bool hadPrevious = Storage.exists(file.c_str());
+  if (hadPrevious && !Storage.rename(file.c_str(), backup.c_str())) {
+    Storage.remove(temp.c_str());
+    LOG_ERR("PHTP", "Cannot back up token file");
+    return false;
+  }
+  if (!Storage.rename(temp.c_str(), file.c_str())) {
+    if (hadPrevious && !Storage.rename(backup.c_str(), file.c_str()))
+      LOG_ERR("PHTP", "Token backup retained for later recovery");
+    LOG_ERR("PHTP", "Cannot install staged token");
+    return false;
+  }
+  if (hadPrevious && !Storage.remove(backup.c_str())) LOG_ERR("PHTP", "Token saved; backup cleanup deferred");
   return true;
 }
 
@@ -190,7 +286,7 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
             Headers* responseHeaders, const std::function<bool()>& shouldAbort) {
   WifiPowerSaveGuard psGuard;
   freeink::SecureHttpClient tmp;
-  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers);
+  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers, shouldAbort);
   if (!httpPtr) return -1;
   freeink::SecureHttpClient& http = *httpPtr;
 
@@ -205,8 +301,19 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
           return false;
         }
         const size_t needed = out.length() + len;
-        // Grow geometrically instead of reallocating for every network chunk.
-        if (needed > reserved) reserved = std::min(maxResponse, std::max(needed, reserved * 2));
+        if (needed > reserved) {
+          // Reserve the whole body once when its length is known; otherwise grow
+          // geometrically instead of reallocating for every network chunk.
+          const bool knownLength = hasKnownLength(http);
+          size_t want = knownLength ? std::max(needed, http.getContentLength())
+                                    : std::min(maxResponse, std::max(needed, reserved * 2));
+          if (want > maxResponse) {
+            LOG_ERR("PHTP", "Response of %u bytes is over the %u byte cap", (unsigned)want, (unsigned)maxResponse);
+            overflow = true;
+            return false;
+          }
+          reserved = want;
+        }
         if (!out.reserve(reserved) || !out.concat(reinterpret_cast<const char*>(data), len)) {
           overflow = true;
           return false;
@@ -223,6 +330,44 @@ int request(freeink::SecureHttpClient* session, const std::string& url, const st
     return -1;
   }
   return status;
+}
+
+int requestStream(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,
+                  const std::string& body, const Headers& headers, const StreamStart& onStart, const StreamData& onData,
+                  bool& complete, const std::function<bool()>& shouldAbort) {
+  complete = false;
+  WifiPowerSaveGuard psGuard;
+  freeink::SecureHttpClient tmp;
+  freeink::SecureHttpClient* httpPtr = openClient(session, tmp, url, headers, shouldAbort);
+  if (!httpPtr) return -1;
+  freeink::SecureHttpClient& http = *httpPtr;
+
+  bool started = false;
+  bool stopped = false;
+  const auto start = [&] {
+    const long length =
+        hasKnownLength(http) ? static_cast<long>(std::min<size_t>(http.getContentLength(), LONG_MAX)) : -1;
+    started = onStart(http.getStatus(), http.getHeaders(), length);
+    return started;
+  };
+  const int status = http.sendRequest(
+      method.c_str(), reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+      [&](const uint8_t* data, size_t len) {
+        if ((!started && !start()) || !onData(data, len)) {
+          stopped = true;
+          return false;
+        }
+        return true;
+      },
+      shouldAbort);
+  complete = status >= 0 && !stopped && http.responseComplete();
+  // An empty body never calls onData, so start here.
+  if (complete && !started && !start()) complete = false;
+  if (!complete) {
+    LOG_ERR("PHTP", "Streamed request failed: status=%d started=%d stopped=%d %s", status, started, stopped,
+            url.c_str());
+  }
+  return started ? status : -1;
 }
 
 int requestToFile(freeink::SecureHttpClient* session, const std::string& url, const std::string& method,

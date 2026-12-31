@@ -68,9 +68,11 @@ python scripts/patch_pioarduino_cache.py --prepare-platform
 
 Preparation removes the platform installer's SCons replacement; the Core still
 supplies SCons. Keep each build job's tool directory isolated and include
-`.platformio` in its path for the framework-restoration check. Ubuntu cppcheck
-also needs `libpcre3`. Waveshare uses application LTO with its prebuilt
-`dio_opi` TinyUSB core to fit the existing 6.25 MiB OTA partitions.
+`.platformio` in its path for the framework-restoration check. On Ubuntu,
+the bundled cppcheck executable requires `libpcre3`; CI pins Ubuntu 24.04 and
+falls back to a SHA-256-verified archive deb if apt lacks it. Waveshare 3.97
+and Paper Mono use application LTO (`-flto=auto`) with the prebuilt `dio_opi`
+TinyUSB core to fit the existing 6.25 MiB OTA partitions.
 
 ## Build Environment
 
@@ -88,15 +90,17 @@ local development artifacts. X4 Pro builds and exports are retired.
   * `waveshare_epaper_397`: Waveshare ePaper 3.97 development build
   * `waveshare_epaper_397_debug`: USB-only control/diagnostic build (`-ws397-dbg`), never an OTA target
   * `waveshare_epaper_397_nightly`: Waveshare Nightly build
+  * `papermono`: M5Stack Paper Mono development build
+  * `papermono_nightly`: M5Stack Paper Mono Nightly build
   * `simulator`: Native desktop simulator for UI development
   * `simulator_waveshare_ui`: Button-driven 800×480 Waveshare UI preview
   * `simulator_managed_acceptance`: Managed-service contract acceptance on the Waveshare UI profile
 
 ### Nightly version inputs
 
-`waveshare_epaper_397_nightly` interpolates `CROSSPOINT_RC_HASH` and
-`CROSSPOINT_BUILD_KIND` into the embedded version. Set both before a direct
-Nightly build or the Nightly build step in `./bin/ci-check`:
+`waveshare_epaper_397_nightly` and `papermono_nightly` interpolate
+`CROSSPOINT_RC_HASH` and `CROSSPOINT_BUILD_KIND` into the embedded version.
+Set both before a direct Nightly build or the Nightly build step in `./bin/ci-check`:
 
 ```bash
 export CROSSPOINT_RC_HASH="$(git rev-parse --short=7 HEAD)"
@@ -307,7 +311,23 @@ build_flags =
 **Rules**:
 - **NEVER commit** `platformio.local.ini`
 - **NEVER put** personal info (serial ports, credentials) in main `platformio.ini`
-- Use `${base.build_flags}` to extend (not replace) base flags
+- Preserve the selected hardware and mode flags when overriding `build_flags`.
+
+Display experiments belong in this ignored local file. For example, to inspect
+Metalio text transitions without adding a shared build target:
+
+```ini
+[env:metalio_eink4]
+build_flags =
+  ${metalio_eink4_hardware.build_flags}
+  ${mode_dev.build_flags}
+  -DSSD1677_PROBE_DEBUG=1
+```
+
+Use the same pattern with `sticky_hardware` or `metalio_eink4_hardware` and
+`-DFREEINK_SSD1677_COMBINED_AA=0` for a local AA rollback comparison. Remove the
+override before producing release or acceptance images. Historical experiment
+names are not available as compatibility aliases.
 
 See also: [getting-started](../contributing/getting-started.md) for first-time toolchain setup, [testing-and-debugging.md](testing-and-debugging.md) for build/monitor commands.
 

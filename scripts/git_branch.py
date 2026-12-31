@@ -109,18 +109,26 @@ def get_base_version(project_dir):
     return config.get('crosspoint', 'version')
 
 
+DEV_VERSION_SLUGS = {
+    'waveshare_epaper_397': 'ws397',
+    'waveshare_epaper_397_debug': 'ws397',
+    'papermono': 'pmono',
+}
+
+
 def inject_version(env):
     pioenv = env['PIOENV']
     # Only applies to development environments; release envs set the
     # version via build_flags in platformio.ini and are unaffected.
-    if pioenv not in ('waveshare_epaper_397', 'waveshare_epaper_397_debug'):
+    version_slug = DEV_VERSION_SLUGS.get(pioenv)
+    if not version_slug:
         return
 
     project_dir = env['PROJECT_DIR']
     base_version = get_base_version(project_dir)
     short_sha = get_git_short_sha(project_dir)
     suffix = 'dbg' if pioenv.endswith('_debug') else 'dev'
-    version_string = f'{base_version}-{short_sha[:7]}-ws397-{suffix}'
+    version_string = f'{base_version}-{short_sha[:7]}-{version_slug}-{suffix}'
 
     def export_firmware(target, source, env):
         image = Path(target[0].get_abspath())

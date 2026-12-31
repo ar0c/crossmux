@@ -64,7 +64,7 @@ jobs:
           key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
           restore-keys: pio-cache-${{ runner.os }}-
 
-      - name: Build Waveshare 3.97 firmware
+      - name: Build maintained firmware targets
         run: |
           set -euo pipefail
-          pio run -e waveshare_epaper_397
+          pio run -e waveshare_epaper_397 -e papermono

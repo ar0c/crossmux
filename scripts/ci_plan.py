@@ -15,6 +15,7 @@ JOB_FLAGS = {
     'unit-tests': 'tests',
     'select_runner': 'firmware',
     'build-default': 'firmware',
+    'build-papermono': 'firmware',
     'build-simulator': 'simulator',
 }
 DOC_SUFFIXES = {'.md', '.rst', '.txt', '.png', '.jpg', '.jpeg', '.svg', '.gif', '.webp', '.pdf'}

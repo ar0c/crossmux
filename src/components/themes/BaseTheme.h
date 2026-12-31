@@ -17,8 +17,10 @@ struct RecentBook;
 namespace freeink {
 namespace ui {
 struct HeaderProps;
+struct Rect;
 struct BitmapRef;
 struct ListItem;
+class DrawTarget;
 }  // namespace ui
 }  // namespace freeink
 
@@ -191,8 +193,11 @@ enum UIIcon {
 namespace UiHighDpiProfile {
 constexpr void apply(ThemeMetrics& metrics) {
   if (enabled) {
-    metrics.batteryWidth = batteryWidth;
-    metrics.batteryHeight = batteryHeight;
+    // INX applies this profile both to its preset and when publishing metrics.
+    if (metrics.batteryHeight != batteryHeight) {
+      metrics.batteryWidth = (metrics.batteryWidth + 1) * batteryScale;
+      metrics.batteryHeight = batteryHeight;
+    }
     metrics.statusBarVerticalMargin = readerStatusHeight;
     metrics.statusBarHorizontalMargin = readerStatusHorizontalMargin;
     metrics.headerHeight = headerHeight;
@@ -329,6 +334,10 @@ class BaseTheme {
   void drawBatteryRight(const GfxRenderer& renderer, Rect rect, bool showPercentage = true,
                         int numericFontId = STATUS_NUMERIC_FONT_ID) const;
   virtual void fillBatteryIcon(const GfxRenderer& renderer, Rect rect, uint16_t percentage) const;
+#ifdef CROSSMUX_UI_PROFILE_HIGH_DPI
+  virtual void drawBatteryGlyph(freeink::ui::DrawTarget& target, freeink::ui::Rect rect, uint16_t percentage,
+                                bool charging) const;
+#endif
   void drawButtonHintsWithStyle(GfxRenderer& renderer, const char* btn1, const char* btn2, const char* btn3,
                                 const char* btn4, bool upstreamStyle) const;
   virtual void drawButtonHints(GfxRenderer& renderer, const char* btn1, const char* btn2, const char* btn3,
@@ -379,6 +388,17 @@ class BaseTheme {
   // per call (headers draw on the single render task).
   static void applyHeaderStatus(const GfxRenderer& renderer, freeink::ui::HeaderProps& props,
                                 bool upstreamStyle = false);
+  // Status-only overlay: reuse the shared header chrome without changing INX's title or navigation.
+  static void drawHeaderStatus(const GfxRenderer& renderer, Rect rect, const char* date = nullptr);
+  static int headerStatusHeight();
+  // The header band every screen draws in: the caller's full-width rect inset
+  // by the board's side insets, its top edge lowered by the board's
+  // headerOffsetY (bottom edge fixed, so content below keeps its boundary).
+  // Sets props.bleed so the band's fill and rule still span `rect`, and widens
+  // the status line's edge inset to clear rounded corners. Call after
+  // applyHeaderStatus.
+  static freeink::ui::Rect headerBand(const GfxRenderer& renderer, freeink::ui::Rect rect,
+                                      freeink::ui::HeaderProps& props);
   // Edge inset drawHeader uses for the clock/battery status line (detached
   // layouts hug the corner with a legacy 12px inset instead of the padding).
   static int headerStatusInset(bool upstreamStyle = false);
@@ -421,7 +441,7 @@ class BaseTheme {
                             const std::function<std::string(int index)>& buttonLabel,
                             const std::function<UIIcon(int index)>& rowIcon) const;
   static void drawSelectionHandle(const GfxRenderer& renderer, Rect rect, bool left);
-  static void drawSelectionActions(const GfxRenderer& renderer, Rect rect);
+  static void drawSelectionActions(const GfxRenderer& renderer, Rect rect, int count = 3, int firstAction = 0);
   virtual Rect drawPopup(const GfxRenderer& renderer, const char* message) const;
   virtual void drawOptionPopup(const GfxRenderer& renderer, const char* title, const std::vector<std::string>& options,
                                int selectedIndex, int firstVisible = -1) const;

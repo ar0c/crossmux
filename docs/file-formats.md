@@ -121,6 +121,77 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
+### Versions 90 / 91
+
+Versions 90 (Latin) / 91 (CJK) preserve the fork's binary structures and rebuild
+completed and partial sections for deferred runtime TrueType advance rounding,
+RTL bracket mirroring and headings without hyphenation. Non-INX reader margins
+follow the reviewed upstream footer; INX retains its existing geometry.
+Book metadata, saved progress, bookmarks and clipping text are kept. First open
+may paginate again. Partial sentinels are 192/191, derived from
+`0xFE - (completeVersion - 28)`; old partials are rejected too.
+
+The clipping layout-signature version is 3, so geometry from earlier pagination
+is not reused as a selection range. Historical visual baselines remain unchanged.
+
+### Versions 88 / 89
+
+Invalidate completed and partial section caches for font-size-based line spacing,
+ruby space-around layout, RTL focus offsets and TrueType missing-glyph advances
+from upstream versions 69–73. Preserve book metadata and reading progress.
+
+### Versions 86 / 87
+
+Versions 86 (Latin) / 87 (CJK) rebuild completed and partial pagination for the latest justified spacing and bounded greedy wrapping beside drop caps, preventing mid-line hyphens. The binary layout is unchanged from 84/85. Partial sentinels are 196/195, derived from `0xFE - (completeVersion - 28)`.
+
+### Versions 84 / 85
+
+Adds upstream CSS19 explicit inheritance, per-word font IDs, static GIFs, page border boxes and drop caps. Completed and partial caches rebuild. Book metadata remains v12 with the linear flag.
+
+Each TextBlock's BlockStyle stores a signed 32-bit `fontId` after
+`characterSpacing`: the renderer font the line was laid out in, or 0 for the
+section font. Each TextBlock ends with a `hasWordFonts` flag. When set, it is
+followed by three signed 32-bit font ids and one slot byte per word: 0 draws the
+word in the block's font, `n` in font `n - 1`; bit 0x80 of a slot marks CSS
+small caps (the word text keeps its original case). Mixed-size words share the baseline
+of the tallest font. SD (.cpfont) and vector fonts use sized variants for
+headings, CSS font-size blocks, inline runs and drop caps. A font-size span
+holding a whole paragraph sizes that paragraph.
+
+Pages gain two element types. `TAG_PageDropCap` (4) is an initial letter drawn
+scaled up from a font's glyph: position (its `yPos` is the baseline of the last
+spanned line), the renderer font id, the scale in 1/256ths, the word style and
+up to 12 bytes of UTF-8 text. `TAG_PageBorderBox` (5) is a CSS border and/or
+background shade around one page's slice of a block element: position, size,
+width and style for the top, right, bottom and left edges (a side split off by a
+page break has width 0), and a shade flag.
+
+Layout changes keep headings with following content and avoid leaving a
+paragraph's first line alone at a page bottom or its last line alone at a page
+top. Preserved whitespace and inherited block emphasis affect word placement
+and styles. Inline `<br>` breaks omit paragraph spacing, while standalone and
+consecutive breaks add blank lines.
+
+Table columns are sized from a markup pre-scan rather than equal widths.
+Bordered tables frame each grid cell with `PageBorderBox` elements. Cells honor
+CSS padding in grid and stacked layouts. Plain-text rows share a 160-token /
+2 KB budget; rows containing blocks or images use full-width flow to preserve
+paragraphs and illustrations. Older sections are rebuilt for the serialized
+font data, page elements and layout changes.
+
+CSS cache version 16 adds a boolean `preserveWhitespace` byte after `initialLetter`
+and uses defined-property bit 30 for `white-space`.
+CSS cache version 17 stores rules in source order and retains nonadjacent repeated
+selectors so equal-specificity declarations cascade in stylesheet order.
+
+CSS cache version 18 adds a border-component byte after the four border sides.
+Bits 0-3 mark declared widths and bits 4-7 mark declared styles, in top, right,
+bottom, left order. Width and style declarations cascade independently.
+
+CSS cache version 19 extends the serialized `font-style` and `font-weight` enum
+bytes with value 2 for `inherit` (0 normal, 1 italic/bold), so an explicit
+inheritance survives the cache and resolves against the parent style.
+
 ### Versions 82 / 83
 
 Adds a one-byte `bool verticalBottomAlign` immediately after
@@ -299,8 +370,8 @@ import std.mem;
 import std.string;
 import std.core;
 
-#define LATIN_VERSION 82
-#define CHINESE_VERSION 83
+#define LATIN_VERSION 86
+#define CHINESE_VERSION 87
 #define MAX_STRING_LENGTH 65535
 #define FOOTNOTE_NUMBER_LEN 32
 #define FOOTNOTE_HREF_LEN 256
@@ -320,7 +391,9 @@ fn format_string(String s) {
 enum PageElementTag : u8 {
     TAG_PageLine = 1,
     TAG_PageImage = 2,
-    TAG_PageHorizontalRule = 3
+    TAG_PageHorizontalRule = 3,
+    TAG_PageDropCap = 4,
+    TAG_PageBorderBox = 5
 };
 
 enum WordStyle : u8 {
@@ -331,7 +404,8 @@ enum WordStyle : u8 {
     UNDERLINE = 4,
     STRIKETHROUGH = 8,
     SUP = 16,
-    SUB = 32
+    SUB = 32,
+    DISCRETIONARY_HYPHEN = 128  // trailing hyphen inserted by line breaking
 };
 
 enum TextAlign : u8 {
@@ -358,6 +432,7 @@ struct BlockStyle {
     bool isRtl;
     bool directionDefined;
     s8 characterSpacing;
+    s32 fontId;
 };
 
 struct SourceRange {
@@ -387,6 +462,11 @@ struct TextBlock {
 
     String rubyTexts[wordCount] [[comment("One annotation per word, empty when absent")]];
     BlockStyle blockStyle;
+    u8 hasWordFonts;
+    if (hasWordFonts != 0) {
+        s32 wordFonts[3];
+        u8 wordFontSlot[wordCount] [[comment("0 = block font, n = wordFonts[n - 1]; bit 0x80 = small caps")]];
+    }
 };
 
 struct ImageBlock {
@@ -415,6 +495,30 @@ struct PageHorizontalRule {
     u8 thickness;
 };
 
+struct PageDropCap {
+    s16 xPos;
+    s16 yPos;  // baseline of the last spanned line
+    s32 fontId;
+    u16 scale256;
+    WordStyle style;
+    u8 length;
+    char text[length];
+};
+
+struct BorderSide {
+    u8 width;
+    u8 style;  // 0 none, 1 solid, 2 double, 3 dotted, 4 dashed
+};
+
+struct PageBorderBox {
+    s16 xPos;
+    s16 yPos;
+    u16 width;
+    u16 height;
+    BorderSide sides[4];  // top, right, bottom, left
+    bool shaded;
+};
+
 struct PageElement {
     PageElementTag pageElementType;
     if (pageElementType == TAG_PageLine) {
@@ -423,6 +527,10 @@ struct PageElement {
         PageImage pageImage [[inline]];
     } else if (pageElementType == TAG_PageHorizontalRule) {
         PageHorizontalRule horizontalRule [[inline]];
+    } else if (pageElementType == TAG_PageDropCap) {
+        PageDropCap dropCap [[inline]];
+    } else if (pageElementType == TAG_PageBorderBox) {
+        PageBorderBox borderBox [[inline]];
     } else {
         std::error(std::format("Unknown page element type: {}", pageElementType));
     }
@@ -1002,6 +1110,12 @@ build-assigned discovery counter — breaks ties and carries books whose
 filesystem reports no time. Fold version 3 introduced the timestamp key; a
 fold bump rebuilds ranks while preserving `firstSeen`.
 Fold version 4 preserves leading articles in title sort and search keys.
+Fold version 5 uses the shared Hebrew/Arabic mark helpers and additionally drops
+U+05C8 and U+05C9, matching the reviewed upstream table. Library folding still
+drops the existing Arabic mark ranges, including shaddah; dictionary lookup
+keeps its narrower normalization. An older fold version rebuilds search/sort
+keys and re-reads book metadata when enabled, while preserving `firstSeen` and
+the previous live index if rebuilding fails. The binary format remains version 2.
 
 Sections are 512-byte aligned so each starts on an SD block boundary.
 
@@ -1109,3 +1223,9 @@ with a valid marker restores the old image/mode before clearing the marker;
 malformed markers and failed rollback preserve recovery files. Legacy `.bak`
 files without a marker remain recoverable. Existing font, book, paging and
 settings binary layouts are unchanged.
+
+The transparent overlay has its own target `/sleep-overlay.bmp` and independent
+`/sleep-overlay.bmp.part`, `.bak`, and `.txn` files. Its marker uses the same
+version 1 three-byte schema. Recovery checks both targets; committing a normal
+sleep image and committing an overlay never overwrite one another's image or
+transaction files.

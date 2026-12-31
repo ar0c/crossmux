@@ -184,7 +184,7 @@ int main() {
                     continue
                 hardware_environments.add(section)
                 self.assertIn("-DFREEINK_CAP_BLE_HID_HOST=1", flags)
-                self.assertIn("h2zero/NimBLE-Arduino @ 2.3.8", libraries)
+                self.assertIn("h2zero/NimBLE-Arduino @ 2.5.1", libraries)
                 self.assertIn("patch_ble_keyboard_host.py", scripts)
                 self.assertIn("configure_nimble_psram.py", scripts)
                 self.assertEqual(resolve(section, "board_build.mcu"), "esp32s3")
@@ -194,7 +194,12 @@ int main() {
                 self.assertFalse(resolve(section, "custom_nimble_config"))
                 self.assertFalse(resolve(section, "custom_sdkconfig"))
                 self.assertEqual(resolve(section, "board_build.arduino.memory_type"), "dio_opi")
-        expected_environments = {"env:waveshare_epaper_397", "env:waveshare_epaper_397_nightly"}
+        expected_environments = {
+            "env:waveshare_epaper_397",
+            "env:waveshare_epaper_397_nightly",
+            "env:papermono",
+            "env:papermono_nightly",
+        }
         if config.has_section("env:waveshare_epaper_397_debug"):
             expected_environments.add("env:waveshare_epaper_397_debug")
         self.assertEqual(hardware_environments, expected_environments)
