@@ -373,14 +373,12 @@ void EpubReaderActivity::prepareForSleep() {
   READING_STATS.endSession();
   ACHIEVEMENTS.recordSessionEnded(READING_STATS.getLastSessionSnapshot());
   READING_STATS.saveToFile();
-  {
-    RenderLock lock;
-    if (section) {
-      nextPageNumber = section->currentPage;
-      cachedChapterTotalPageCount = section->estimatedTotalPages();
-    }
-    section.reset();
+  // ActivityManager::prepareForSleep() already holds the non-recursive RenderLock.
+  if (section) {
+    nextPageNumber = section->currentPage;
+    cachedChapterTotalPageCount = section->estimatedTotalPages();
   }
+  section.reset();
 #endif
   ReaderActivity::prepareForSleep();
 }
